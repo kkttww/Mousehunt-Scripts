@@ -352,15 +352,17 @@
     return isFinite(n) ? n : 0;
   }
 
+  // A hidden tab only wakes about once a minute, so one late poll can outlast the timeout:
+  // give up only after the timeout AND at least 3 checks (the last one after the deadline).
   async function waitFor(fn, timeout = 5000, interval = 200) {
     const end = Date.now() + timeout;
-    while (Date.now() < end) {
+    for (let polls = 1; ; polls++) {
       let r = null;
       try { r = fn(); } catch (e) { r = null; }
       if (r) return r;
+      if (Date.now() >= end && polls >= 3) return null;
       await sleep(interval);
     }
-    return null;
   }
 
   function isVisible(el) {
