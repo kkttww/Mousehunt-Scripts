@@ -6,3 +6,4 @@ prototype-*.html
 .claude/
 tests/
 CONTEXT.md
+.scratch/
