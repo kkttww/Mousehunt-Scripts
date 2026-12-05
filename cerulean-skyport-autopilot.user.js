@@ -228,6 +228,43 @@
     { type: 'gas_shipment', label: 'Atmospherium Gas Shipment', costKey: 'debris', cost: 20, reserveKey: 'minDebris' },
   ];
 
+  // Map mode: which Skyport mice each stage + cheese attracts (no charm), from MHCT attraction rates (MHI's
+  // cache). Attraction, not catch rate. Stage 'raid' means any raid location.
+  const DOCK_MICE = ['Port Pillager', 'Amateur Knife Juggler', 'Treacherous Dock Lurker'];
+  const SCRAP_MICE = ['Stubby Scrap Scavenger', 'Sly Skulking Scrapper', 'Hefty Hulking Hauler'];
+  const CANISTER_MICE = ['Careless Canister Rider', 'Covetous Canister Thief', 'Colossal Canister Collector'];
+  const STONE_MICE = ['Swift Stone Snatcher', 'Greedy Stone Grappler', 'Boulder and Pebble'];
+  const AURORA_MICE = ['Acrobatic Aurora Bandit', 'Arrogant Aurora Connoisseur', 'Audacious Aurora Embezzler'];
+  const QUARTERMASTER = 'Quarrelsome Quartermaster';
+  // Who each cheese attracts at each stage (MHCT, all time): the dock mice come to standard cheese at every
+  // stage, the Quartermaster to Romano at every stage (docked 15%, shipments 20%). Map mode uses the thrifty
+  // pairs only (mapPlan).
+  const MAP_ATTRACT = {
+    docked: { gouda: DOCK_MICE, superbrie: DOCK_MICE, swiss: SCRAP_MICE, romano: [...SCRAP_MICE, QUARTERMASTER],
+      bocconcini: ['Cluttergrin the Commodore of Curiosities'] },
+    gas_shipment: { swiss: CANISTER_MICE, romano: [...CANISTER_MICE, QUARTERMASTER],
+      bocconcini: ['Slipstream the Virtuoso of Vapours'], gouda: DOCK_MICE, superbrie: DOCK_MICE },
+    cloudstone_shipment: { swiss: STONE_MICE, romano: [...STONE_MICE, QUARTERMASTER],
+      bocconcini: ['Craggerclaw the Magnate of Minerals'], gouda: DOCK_MICE, superbrie: DOCK_MICE },
+    spice_shipment: { swiss: AURORA_MICE, romano: [...AURORA_MICE, QUARTERMASTER],
+      bocconcini: ['Shimmerdread the Sovereign of Spice'], gouda: DOCK_MICE, superbrie: DOCK_MICE },
+    raid: { bocconcini: ['Captain Crook'] },
+  };
+  // Bosses attracted only by Bocconcini at their stage; map targets that get the minluck weapon pick.
+  const SKY_COMMANDERS = ['Cluttergrin the Commodore of Curiosities', 'Slipstream the Virtuoso of Vapours',
+    'Craggerclaw the Magnate of Minerals', 'Shimmerdread the Sovereign of Spice'];
+  // Leave-last suggestion order: Bocconcini bosses off the Spice route (never attracted by the default bait
+  // settings; Gas has the fewest hunts, Cluttergrin's docked-Bocconcini window before a raid comes last).
+  const LEAVE_LAST_ORDER = ['Slipstream the Virtuoso of Vapours', 'Craggerclaw the Magnate of Minerals',
+    'Cluttergrin the Commodore of Curiosities'];
+  const SHIP_SHORT = { gas_shipment: 'Gas', cloudstone_shipment: 'Cloudstone', spice_shipment: 'Spice' };
+  const STAGE_SHORT = { docked: 'Docked', gas_shipment: 'Gas', cloudstone_shipment: 'Cloudstone', spice_shipment: 'Spice', raid: 'Raid' };
+  // Short mouse names: bosses by their first word (Slipstream), the rest by their last (Pillager).
+  const shortName = (name) => {
+    const w = String(name).split(' ');
+    return SKY_COMMANDERS.includes(name) || name === 'Captain Crook' ? w[0] === 'Captain' ? 'Crook' : w[0] : w[w.length - 1];
+  };
+
   const SEL = {
     hud: '.headsUpDisplayCeruleanSkyportView',
     prepView: '.ceruleanSkyportPrepView',
@@ -298,6 +335,8 @@
     showSettings: false,      // panel sections folded until opened
     showResources: false,
     showLog: false,
+    showMap: false,
+    focus: 'autopilot',       // Map mode: 'autopilot' | 'map' (clear the Skyport map, then hand back)
   };
 
   /* ------------------------------------------------------------------ *
@@ -336,6 +375,8 @@
     tickTimer: null,
     status: { kind: 'idle', lead: 'Starting…', detail: '' },
     log: loadLog(),
+    plan: null,         // Map mode: the last plan (panel)
+    mapWarned: new Set(),
   };
 
   /* ------------------------------------------------------------------ *
@@ -343,6 +384,16 @@
    * ------------------------------------------------------------------ */
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const $1 = (sel, root) => (root || document).querySelector(sel);
+  // A JSON object kept in localStorage under `key`: load() gives {} when it is missing, corrupt or unavailable.
+  const jsonStore = (key) => ({
+    load() {
+      try { const d = JSON.parse(localStorage.getItem(key) || 'null'); if (d && typeof d === 'object') return d; } catch (e) { /* corrupt or unavailable */ }
+      return {};
+    },
+    save(d) {
+      try { localStorage.setItem(key, JSON.stringify(d)); } catch (e) { /* storage unavailable */ }
+    },
+  });
 
   function toNum(v) {
     if (v == null) return 0;
@@ -589,6 +640,8 @@
       hint: `Bocconcini on Spice, Swiss on the rest. Swiss once Bocconcini runs out, hits the minimum, or the location has ${INTEL_CAP} intel.` },
   };
   const baitMode = (c = cfg) => BAIT_MODES[c.spiceMode] || BAIT_MODES.swiss;
+  // Bocconcini to keep: the Bait setting's Min, where the mode uses one. Map targets only use what is above it.
+  const boccKeep = (c = cfg) => (baitMode(c).useMin ? Math.max(0, toNum(c.boccMin)) : 0);
 
   // The shipment bait rule in one place: the premium cheese while you have it (above the minimum, where it
   // applies), otherwise Swiss on every shipment. Returns the cheese per shipment type, why the premium
@@ -683,6 +736,19 @@
     return { charm, enough: enough.length > 0 };
   }
 
+  // A charm you armed: removed when the trap's luck without it reaches minluck. Only luck charms, only a known
+  // minluck (the target-100 fallback keeps it). `cur`: armedGear(); `ml`: { value, source }. Returns
+  // { remove, note }; the ship charm module's luck.spare() runs it on the trap.
+  function spareVerdict(cur, ml) {
+    if (!cur.charm) return { remove: false, note: '' };
+    const without = cur.luck - cur.charm.luck;
+    const luck = `luck ${without}/${ml.value === Infinity ? '∞' : ml.value} without it`;
+    if (!(cur.charm.luck > 0)) return { remove: false, note: `${cur.charm.name} is yours, kept (not a luck charm)` };
+    if (ml.source === 'fallback') return { remove: false, note: `${cur.charm.name} is yours, kept (minluck unknown)` };
+    if (without >= ml.value) return { remove: true, note: `${cur.charm.name} not needed (${luck}), removed` };
+    return { remove: false, note: `${cur.charm.name} is yours, kept (${luck})` };
+  }
+
   function backedOff(kind) {
     return (rt.backoff[kind] || 0) > Date.now();
   }
@@ -739,22 +805,301 @@
     return { kind: 'fuel', label: `Turn RaidBuster Cannonballs ${want ? 'on' : 'off'}`, done: `✔ Cannonballs ${want ? 'on' : 'off'}`, run: () => setFuel(want) };
   }
 
+  // Stage bait policy: which cheese goes on at a stage, and why, with the leave-last mouse kept safe. One
+  // owner for your Bait and Docked settings, the Swiss fallback (out, at the Bocconcini minimum, location at
+  // INTEL_CAP intel), Map targets and protection (ctx.protect: the leave-last mouse, or null).
+
+  // Does `cheese` at `stage` ('docked', 'raid' or a shipment type) attract `mouse`?
+  const lures = (stage, cheese, mouse) => ((MAP_ATTRACT[stage] || {})[cheese] || []).includes(mouse);
+
+  // A mouse protection can keep safe: a blocked shipment cheese becomes Swiss, so not a mouse Swiss attracts,
+  // and never Captain Crook (every raid).
+  const canProtect = (mouse) => mouse !== 'Captain Crook' && !Object.keys(MAP_ATTRACT).some((st) => lures(st, 'swiss', mouse));
+
+  // stageBait(s, ctx, stage, want): `stage` is 'docked', 'raid', 'flight' (the shipment in flight) or a shipment
+  // type; `want` is a Map target's cheese (else your settings decide). Returns { cheese, reason, unprotected,
+  // keep, capped }: `cheese` is a cheese key, docked also 'disarm' | 'none', raid null for no raid;
+  // `unprotected` is the pick before protection; `keep` how many of the cheese must stay (the Bocconcini
+  // minimum: at or below it the caller crafts or waits); `capped`: Swiss because the location is full of intel.
+  function stageBait(s, ctx, stage, want = null) {
+    const c = ctx.cfg;
+    const last = ctx.protect || null;
+    const keepOf = (cheese) => (cheese === 'bocconcini' ? boccKeep(c) : 0);
+    const keptOff = (cheese) => `kept off ${BAITS[cheese].label}: it would catch ${shortName(last)}`;
+    if (stage === 'raid') {
+      const blocked = !!last && lures('raid', 'bocconcini', last);
+      return { cheese: blocked ? null : 'bocconcini', reason: blocked ? `no raids: they would catch ${shortName(last)}` : '',
+        unprotected: 'bocconcini', keep: 0, capped: false };
+    }
+    if (stage === 'docked') {
+      const choice = want || c.dockedAction;
+      const res = { cheese: choice, reason: '', unprotected: choice, keep: BAITS[choice] ? keepOf(choice) : 0, capped: false };
+      // Under Leave as-is the cheese that counts is the one already armed (often Bocconcini after a raid).
+      const armed = BAITS[choice] ? choice : choice === 'none' && s.bait.armed ? s.baitKey : null;
+      if (armed && BAITS[armed] && last && lures('docked', armed, last)) return Object.assign(res, { cheese: 'disarm', reason: keptOff(armed), keep: 0 });
+      return res;
+    }
+    const type = stage === 'flight' ? s.shipType : stage;
+    const intel = stage === 'flight' ? s.shipIntel : (s.shipments[type] || {}).intel;
+    let res;
+    if (want) {
+      res = { cheese: want, reason: '', capped: false };
+    } else {
+      const bait = shipmentBait(s, c);
+      const capped = bait.capped(type, intel);
+      const reason = capped ? `location at ${intel} intel, Swiss` : bait.fallback === 'out' ? `out of ${BAITS[baitMode(c).cheese].label}, Swiss`
+        : bait.fallback === 'min' ? 'Bocconcini at your Min, Swiss' : '';
+      res = { cheese: bait.forShipment(type, intel), reason, capped };
+    }
+    res.unprotected = res.cheese;
+    if (last && lures(type, res.cheese, last)) Object.assign(res, { cheese: 'swiss', reason: `${keptOff(res.cheese)}, Swiss`, capped: false });
+    res.keep = keepOf(res.cheese);
+    return res;
+  }
+
+  // The Map section's cautions for the leave-last mouse `last`: your Bait / Docked settings that protection
+  // overrides, and, with Auto Bait off (nothing is swapped then), an armed cheese that would catch it here.
+  function baitCautions(s, c, last) {
+    if (!last) return [];
+    const out = [];
+    const name = shortName(last);
+    const mode = baitMode(c);
+    const ships = !mode.cheese ? [] : SHIPMENTS.filter((x) => (!mode.spiceOnly || x.type === 'spice_shipment') && lures(x.type, mode.cheese, last));
+    if (ships.length) out.push(`${BAITS[mode.cheese].label} on ${ships.map((x) => SHIP_SHORT[x.type]).join(', ')} would catch ${name}: Swiss there until you catch it.`);
+    if (BAITS[c.dockedAction] && lures('docked', c.dockedAction, last)) out.push(`${BAITS[c.dockedAction].label} docked would catch ${name}: nothing armed docked until you catch it.`);
+    const here = !s ? null : s.isIntercepting ? 'raid' : s.inFlight ? s.shipType : 'docked';
+    if (s && !c.autoBait && s.bait.armed && s.baitKey && lures(here, s.baitKey, last)) {
+      out.push(`Auto Bait is off: the armed ${BAITS[s.baitKey].label} would catch ${name}.`);
+    }
+    return out;
+  }
+
+  // The Map section's notices for the toggles Map mode needs on to reach the map mice left (the leave-last mouse
+  // too once you press Catch last mouse): Paused, Auto Bait, Auto Launch for mice only shipments attract, Auto
+  // Raid for Captain Crook.
+  function mapToggles(map, c) {
+    if (!map) return [];
+    const keep = !map.catchLast ? map.leaveLast : null;
+    const mice = map.remaining.filter((m) => m !== keep);
+    if (!mice.length) return [];
+    const who = (list) => list.map(shortName).join(', ');
+    const stages = (m) => Object.keys(MAP_ATTRACT).filter((st) => Object.values(MAP_ATTRACT[st]).some((l) => l.includes(m)));
+    const shipOnly = mice.filter((m) => stages(m).length && stages(m).every((st) => SHIPMENTS.some((x) => x.type === st)));
+    const out = [];
+    if (c.dryRun) out.push('Paused: press Paused to let Map mode act.');
+    if (!c.autoBait) out.push("Auto Bait is off: Map mode can't change your cheese.");
+    if (c.autoLaunch === false && shipOnly.length) out.push(`Auto Launch is off: ${who(shipOnly)} need${shipOnly.length === 1 ? 's' : ''} a shipment.`);
+    if (c.autoRaid === false && mice.includes('Captain Crook')) out.push('Auto Raid is off: Crook needs a raid.');
+    return out;
+  }
+
+  // Map mode's plan for the Skyport map in `map` ({ remaining, leaveLast, catchLast } or null): the stage +
+  // cheese that attracts the most remaining map mice, and `protect`: the leave-last mouse (until Catch last
+  // mouse), never targeted and kept safe by the Stage bait policy. `unhuntable`: mice no usable pair attracts (unknown
+  // to the table, or Romano only and none held: the script never buys). `handBack`: nothing else is left.
+  // Raid mice go first once a raid has its intel; with none ready and nothing else to hunt, the target is the
+  // shipment that earns intel for the richest raid location (`earn`). Shipments below their reserve wait.
+  // `kept`: the saved leave-last pick, which protects before the map has loaded (after a reload).
+  function mapPlan(map, s, c, kept = null) {
+    const keep = map ? (!map.catchLast ? map.leaveLast : null) : kept;
+    const allowed = (stage, cheese) => !keep || !lures(stage, cheese, keep);
+    const suggest = !map ? null : LEAVE_LAST_ORDER.find((m) => map.remaining.includes(m))
+      || (map.remaining.includes(QUARTERMASTER) && c.spiceMode !== 'romano' ? QUARTERMASTER : null);
+    const active = c.focus === 'map' && !!map;
+    if (!active) return { active, target: null, protect: keep, suggest };
+    const wanted = map.remaining.filter((m) => m !== keep);
+    const pairs = Object.keys(MAP_ATTRACT).flatMap((stage) => Object.keys(MAP_ATTRACT[stage]).map((cheese) => ({ stage, cheese })));
+    const attracts = (p, m) => MAP_ATTRACT[p.stage][p.cheese].includes(m);
+    // Cheeses the script never crafts must be held; a raid pair needs Auto Raid (the script never buys).
+    const held = (cheese) => !['romano', 'gouda', 'superbrie'].includes(cheese) || s[cheese] > 0;
+    const raidOn = c.autoRaid !== false;
+    // Auto Launch off: no shipment is a target (the next stage is the dock); the one in flight is still hunted.
+    const launchOn = c.autoLaunch !== false;
+    const launchable = (stage) => launchOn || !SHIPMENTS.some((x) => x.type === stage);
+    // Thrifty pairs only. A shipment's hunts stay on Swiss or Bocconcini: standard cheese there would trade the
+    // shipment's loot for dock mice, who come to it at the dock just as often, and Romano (rare) goes on only
+    // docked, for the Quartermaster (your choice; Map mode holds at the dock meanwhile).
+    const thrifty = (p) => p.stage === 'docked' || p.stage === 'raid' || !['gouda', 'superbrie', 'romano'].includes(p.cheese);
+    const huntablePair = (p) => thrifty(p) && allowed(p.stage, p.cheese) && held(p.cheese) && (p.stage !== 'raid' || raidOn);
+    // Bocconcini at your Min and Auto Craft off: boss pairs wait (raids keep their own rule: 25 Bocconcini).
+    const boccShort = !c.autoCraft && s.bocconcini <= boccKeep(c);
+    const bossPair = (p) => p.cheese === 'bocconcini' && p.stage !== 'raid';
+    const usable = (p) => huntablePair(p) && !(boccShort && bossPair(p));
+    const why = (m) => {
+      const ps = pairs.filter((p) => attracts(p, m));
+      if (!ps.length) return 'not in the map table';
+      if (!raidOn && ps.every((p) => p.stage === 'raid')) return 'Auto Raid is off';
+      const need = ps.find((p) => p.stage !== 'raid' && !held(p.cheese));
+      return need ? `needs ${BAITS[need.cheese].label}` : 'kept for last';
+    };
+    const unhuntable = wanted.filter((m) => !pairs.some((p) => huntablePair(p) && attracts(p, m))).map((m) => ({ mouse: m, why: why(m) }));
+    const huntable = wanted.filter((m) => !unhuntable.some((u) => u.mouse === m));
+    // 'ok', 'reserve' (below your Reserve + cost) or 'no' (the game won't ship it). In flight no shipment can
+    // ship, so the plan is the next one to launch.
+    const shipStatus = (type) => {
+      const sh = SHIPMENTS.find((x) => x.type === type);
+      if (!sh) return 'ok';   // docked
+      const live = s.shipments[type];
+      if (!s.isShipping && Object.keys(s.shipments).length && (!live || !live.canShip)) return 'no';
+      return s[sh.costKey] >= toNum(c[sh.reserveKey]) + shipmentCost(sh, s) ? 'ok' : 'reserve';
+    };
+    const shipOk = (type) => shipStatus(type) === 'ok';
+    const raid = pickRaid(s);
+    const ready = (p) => usable(p) && launchable(p.stage) && (p.stage === 'raid' ? !!raid : shipOk(p.stage));
+    // The pair among `list` that attracts the most huntable map mice (a ready raid always wins).
+    const best = (list) => {
+      let top = null;
+      for (const p of list) {
+        // In the table's order (the stage's own mice, then the Quartermaster), not the map's alphabetical one.
+        const mice = MAP_ATTRACT[p.stage][p.cheese].filter((m) => huntable.includes(m));
+        if (!mice.length) continue;
+        const t = { stage: p.stage, cheese: p.cheese, mice, boss: SKY_COMMANDERS.find((m) => mice.includes(m)) || null };
+        if (p.stage === 'raid') return Object.assign(t, { raid });
+        if (!top || mice.length > top.mice.length) top = t;
+      }
+      return top;
+    };
+    // In flight the stage is fixed: only the cheese can still be chosen.
+    const forStage = (stage) => best(pairs.filter((p) => p.stage === stage && usable(p)));
+    let target = best(pairs.filter(ready));
+    if (!target) {
+      const raider = huntable.find((m) => MAP_ATTRACT.raid.bocconcini.includes(m));
+      const intelOf = (type) => (s.shipments[type] || {}).intel || 0;
+      const route = raider && launchOn && SHIPMENTS.map((x) => x.type)
+        .filter((type) => shipOk(type) && allowed(type, 'swiss') && s.raids.some((r) => r.name === (s.shipments[type] || {}).locationName))
+        .sort((a, b) => intelOf(b) - intelOf(a))[0];
+      if (route) target = { stage: route, cheese: 'swiss', mice: [], boss: null, earn: raider };
+    }
+    // The shipment the map needs is below your Reserves: Map mode waits for it (the Autopilot farms meanwhile).
+    if (!target) {
+      const short = launchOn && best(pairs.filter((p) => usable(p) && shipStatus(p.stage) === 'reserve'));
+      if (short) {
+        const sh = SHIPMENTS.find((x) => x.type === short.stage);
+        const item = sh.costKey.charAt(0).toUpperCase() + sh.costKey.slice(1);
+        target = Object.assign(short, { wait: 'reserve',
+          short: { item, have: s[sh.costKey], need: toNum(c[sh.reserveKey]) + shipmentCost(sh, s) } });
+      }
+    }
+    // Only bosses short of Bocconcini left: Map mode stays on and waits for Bocconcini above your Min.
+    if (!target && boccShort) {
+      const waiting = best(pairs.filter((p) => bossPair(p) && huntablePair(p)));
+      if (waiting) target = Object.assign(waiting, { wait: 'bocconcini' });
+    }
+    return { active, target, protect: keep, suggest, forStage, unhuntable, huntable, handBack: !huntable.length };
+  }
+
+  // Map mode's activity line: what this stage does for the map, then where it goes next. '' outside Map
+  // mode and while the map loads (the status line says so); null while waiting docked (the panel shows the wait).
+  function mapActivity(plan, s) {
+    if (!plan || plan.loading || !plan.active || plan.handBack) return '';
+    // Every mouse by its short name (a stage + cheese attracts at most four).
+    const who = (mice) => mice.map(shortName).join(', ');
+    // Romano goes on only for the Quartermaster (docked): the line says so, the scrap mice come along.
+    const romano = (x) => x.cheese === 'romano' && x.mice.includes(QUARTERMASTER);
+    const others = (x) => x.mice.filter((m) => m !== QUARTERMASTER);
+    const also = (x) => (others(x).length ? `, also ${who(others(x))}` : '');
+    const t = plan.target;
+    const goal = (x) => (x.earn ? `raid intel (${shortName(x.earn)})` : romano(x)
+      ? who([QUARTERMASTER, ...others(x)]).replace(shortName(QUARTERMASTER), `${shortName(QUARTERMASTER)} (Romano)`) : who(x.mice));
+    const where = (x) => (x.stage === 'docked' ? 'the dock' : x.stage === 'raid' ? 'a raid' : SHIP_SHORT[x.stage]);
+    const then = t && !t.wait ? `, then ${where(t)} for ${goal(t)}` : '';
+    if (s.isIntercepting) {
+      return plan.huntable.includes('Captain Crook') ? 'Hunting Captain Crook in this raid' : `Finishing the raid${then}`;
+    }
+    if (s.inFlight) {
+      const here = plan.forStage(s.shipType);
+      const ship = SHIP_SHORT[s.shipType] ? `this ${SHIP_SHORT[s.shipType]} shipment` : 'this shipment';
+      if (here) return `Hunting ${who(here.mice)} on ${ship}`;
+      const hunts = `${s.hunts} hunt${s.hunts === 1 ? '' : 's'}`;
+      return `Finishing ${ship} (${hunts})${then}`;
+    }
+    if (!t) return '';
+    if (t.wait) return null;
+    if (t.stage === 'docked') return romano(t) ? `Romano for ${shortName(QUARTERMASTER)} at the dock${also(t)}` : `Hunting ${who(t.mice)} at the dock`;
+    if (t.stage === 'raid') return 'Starting a raid for Captain Crook';
+    return `Launching ${SHIP_SHORT[t.stage]} for ${goal(t)}`;
+  }
+
+  // Map mode's boss for the trap modules (s.luckTarget): the Sky Commander this stage is after, once Bocconcini
+  // is armed (the minluck read needs it), with the power types it is weak to. Null otherwise.
+  function bossTarget(plan, s) {
+    if (!plan || !plan.active || s.isIntercepting || s.baitKey !== 'bocconcini') return null;
+    const t = s.inFlight ? plan.forStage(s.shipType) : plan.target && !plan.target.wait && plan.target.stage === 'docked' ? plan.target : null;
+    if (!t || !t.boss) return null;
+    const effs = (MICE[t.boss] || [0, []])[1];
+    return { name: t.boss, powerTypes: POWER_TYPES.filter((pt, i) => effs[i] > 0) };
+  }
+
+  // The route: the four stage choices (start a raid, launch a shipment with its cheese, the bait in flight, the
+  // bait at the dock) behind one interface, so Map mode and the Autopilot answer the same questions.
+  //   raid() -> raid or null
+  //   launch() -> { sh, cheese, keep, skipped, allCapped, hold } (sh null: nothing to launch; `hold`: why we stay docked)
+  //   flightBait() -> stageBait's answer for the shipment in flight
+  //   dockedBait() -> stageBait's answer for the dock ({ cheese: a cheese key, 'disarm' or 'none', keep, reason })
+  // Every cheese comes from the Stage bait policy, so the leave-last mouse is safe on both routes.
+  function autopilotRoute(s, ctx) {
+    return {
+      raid: () => (stageBait(s, ctx, 'raid').cheese ? pickRaid(s) : null),   // Captain Crook kept for last: no raids
+      launch() {
+        const r = pickShipment(s, ctx.cfg);
+        const bait = r.sh ? stageBait(s, ctx, r.sh.type) : null;
+        return Object.assign(r, { cheese: bait ? bait.cheese : null, keep: bait ? bait.keep : 0 });
+      },
+      flightBait: () => stageBait(s, ctx, 'flight'),
+      dockedBait: () => stageBait(s, ctx, 'docked'),
+    };
+  }
+
+  // Map mode: the plan's target decides; with no target the Autopilot route answers (your Bait settings).
+  function mapRoute(s, ctx, plan) {
+    const auto = autopilotRoute(s, ctx);
+    const t = plan.target && !plan.target.wait ? plan.target : null;   // waiting (Bocconcini or Reserves): farm meanwhile
+    const sh = t && SHIPMENTS.find((x) => x.type === t.stage);
+    return {
+      raid: () => (t && t.stage === 'raid' ? t.raid : null),   // raids only for Captain Crook (your choice)
+      launch() {
+        if (!t) return auto.launch();
+        if (sh) {
+          const bait = stageBait(s, ctx, t.stage, t.cheese);
+          return { sh, cheese: bait.cheese, keep: bait.keep, skipped: '' };
+        }
+        const why = t.stage === 'raid' ? 'waiting for the raid' : `holding at the dock for ${t.mice.join(', ')}`;
+        return { sh: null, skipped: '', hold: `Map: ${why}` };
+      },
+      flightBait() {
+        const here = plan.forStage(s.shipType);
+        return here ? stageBait(s, ctx, 'flight', here.cheese) : auto.flightBait();
+      },
+      dockedBait: () => (t && t.stage === 'docked' ? stageBait(s, ctx, 'docked', t.cheese) : auto.dockedBait()),
+    };
+  }
+  const routeFor = (s, ctx) => (ctx.plan && ctx.plan.active ? mapRoute(s, ctx, ctx.plan) : autopilotRoute(s, ctx));
+
   // The trap step: base first (the Denture Base's luck changes the weapon and charm picks), then the weapon.
   const trapStep = (s, ctx) => ctx.base.action(s) || ctx.weapon.action(s);
 
-  // ctx: { cfg, backedOff(kind), lastCraft, now, shipCharm, raids, weapon, base } (the live objects in tick(), fakes in tests).
+  // ctx: { cfg, backedOff(kind), lastCraft, now, shipCharm, raids, weapon, base, plan, protect } (the live objects in
+  // tick(), fakes in tests). `protect`: the leave-last mouse the Stage bait policy keeps safe, or null.
   // Whatever the stage decides, a decision without an action still gets the trap step (base, then weapon), so
   // no branch (out of cheese, bait idle, backing off…) can leave the trap unchecked. Steps that depend on the
   // trap (the shipment luck check, the raid charm) call trapStep themselves first.
   function decide(s, ctx) {
+    // Map focus with the map's mice still loading (after a reload): nothing changes until the plan is known,
+    // so the stage's cheese never flips to your Bait setting and back.
+    if (ctx.plan && ctx.plan.loading) {
+      return decision(s.isIntercepting ? 'Raid' : s.inFlight ? 'In flight' : 'Docked', 'Map: reading your map first');
+    }
     const p = stageDecision(s, ctx);
     if (p.action) return p;
     const trap = trapStep(s, ctx);
-    return trap ? doing(p.lead, trap) : p;
+    if (trap) return doing(p.lead, trap);
+    const spare = ctx.shipCharm.spareAction(s);   // after the trap: the weapon and base set the luck
+    return spare ? doing(p.lead, spare) : p;
   }
 
   function stageDecision(s, ctx) {
     const { cfg, backedOff, shipCharm, raids } = ctx;
+    const route = routeFor(s, ctx);
     const lead = s.isIntercepting || raids.isActive() ? 'Raid' : s.inFlight ? 'In flight' : 'Docked';
     const fuel = fuelAction(s, ctx);
     if (s.isIntercepting) {
@@ -775,10 +1120,8 @@
         const wpn = trapStep(s, ctx);
         return wpn ? doing(lead, wpn) : decision(lead, `${head} (bait swap off)`);
       }
-      const bait = shipmentBait(s, cfg);
-      const want = bait.forShipment(s.shipType, s.shipIntel);
-      const capped = bait.capped(s.shipType, s.shipIntel);
-      const full = capped ? ` · intel ${s.shipIntel}/${INTEL_CAP}, Swiss` : '';
+      const { cheese: want, capped, keep, reason, unprotected } = route.flightBait();
+      const full = capped ? ` · intel ${s.shipIntel}/${INTEL_CAP}, Swiss` : unprotected !== want ? ` · ${reason}` : '';
       if (s.baitKey === want) {
         const wpn = trapStep(s, ctx);
         if (wpn) return doing(lead, wpn);
@@ -786,13 +1129,13 @@
         if (luck) return doing(lead, luck);
         return decision(lead, `${head}, ${armedText(s, BAITS[want].label)}${full}${shipCharm.note ? ` · ${shipCharm.note}` : ''}`);
       }
-      if (s[want] <= 0) {
-        if (want === 'swiss' && cfg.autoCraft) {
-          const c = craftDecision(s, ctx);
+      if (s[want] <= keep) {
+        if (CRAFTS[want] && cfg.autoCraft) {
+          const c = want === 'swiss' ? craftDecision(s, ctx) : craftDecision(s, ctx, want, keep + 2);
           if (c.action) return doing(lead, c.action);
-          return decision(lead, `${head}, out of Swiss. ${c.note}`, !!c.warn);
+          return decision(lead, `${head}, ${s[want] > 0 ? `${CRAFTS[want].label} at your Min` : `out of ${CRAFTS[want].label}`}. ${c.note}`, !!c.warn);
         }
-        return decision(lead, `${head}, out of ${BAITS[want].label}`);
+        return decision(lead, `${head}, ${s[want] > 0 ? `${BAITS[want].label} at your Min` : `out of ${BAITS[want].label}`}`);
       }
       if (backedOff('bait')) return decision(lead, `${head}, bait swap backing off`, true);
       const why = capped ? ` (location at ${s.shipIntel} intel)` : '';
@@ -803,7 +1146,7 @@
     let note = '';
     let warn = false;
     if (cfg.autoRaid && !s.isShipping) {
-      const raid = pickRaid(s);
+      const raid = route.raid();
       if (raid) {
         if (s.bocconcini < RAID_MIN_BOCCONCINI) {
           const c = cfg.autoCraft ? craftDecision(s, ctx, 'bocconcini', RAID_MIN_BOCCONCINI) : { note: 'auto-craft off' };
@@ -821,9 +1164,11 @@
       }
     }
     if (cfg.autoLaunch && !s.isShipping) {
-      const { sh, skipped, allCapped } = pickShipment(s, cfg);
+      const { sh, cheese, keep, skipped, allCapped, hold } = route.launch();
       if (skipped) note = note ? `${note} · ${skipped}` : skipped;
-      if (!sh) {
+      if (hold) {
+        note = note ? `${note} · ${hold}` : hold;
+      } else if (!sh) {
         note = allCapped
           ? `${skipped}, every affordable route is full; start a raid or wait for rotation`
           : 'No shipment affordable above reserves';
@@ -832,18 +1177,16 @@
         note = `Ready for ${sh.label}, open Camp to launch`;
         warn = false;
       } else {
-        const live = s.shipments[sh.type];
-        const cheese = shipmentBait(s, cfg).forShipment(sh.type, live ? live.intel : null);
-        if (cheese === 'swiss' && s.swiss < MIN_SWISS) {
-          if (cfg.autoCraft) {
-            const c = craftDecision(s, ctx);
-            if (c.action) return doing(lead, c.action);
-            note = c.note;
-            warn = !!c.warn;
-          } else {
-            note = `Need ${MIN_SWISS} Swiss to launch (auto-craft off)`;
-            warn = false;
-          }
+        if (cheese === 'bocconcini' && s.bocconcini <= keep) {
+          const c = cfg.autoCraft ? craftDecision(s, ctx, 'bocconcini', keep + 2) : { note: `Need Bocconcini for ${sh.label} (auto-craft off)` };
+          if (c.action) return doing(lead, c.action);
+          note = c.note;
+          warn = !!c.warn;
+        } else if (cheese === 'swiss' && s.swiss < MIN_SWISS) {
+          const c = cfg.autoCraft ? craftDecision(s, ctx) : { note: `Need ${MIN_SWISS} Swiss to launch (auto-craft off)` };
+          if (c.action) return doing(lead, c.action);
+          note = c.note;
+          warn = !!c.warn;
         } else if (backedOff('launch')) {
           note = 'Launch retry backing off';
           warn = true;
@@ -853,28 +1196,39 @@
         }
       }
     }
-    return dockedBaitDecision(s, ctx, note, warn);
+    return dockedBaitDecision(s, ctx, route.dockedBait(), note, warn);
   }
 
-  function dockedBaitDecision(s, ctx, note, warn) {
+  // `bait`: the Stage bait policy's answer for the dock.
+  function dockedBaitDecision(s, ctx, bait, note, warn) {
     const { cfg, backedOff } = ctx;
+    const choice = bait.cheese;
     const parts = note ? [note] : [];
     const docked = (tail, w = warn) => decision('Docked', [...parts, tail].filter(Boolean).join(' · '), w);
     const wpn = trapStep(s, ctx);
-    if (!cfg.autoBait || cfg.dockedAction === 'none') return wpn ? doing('Docked', wpn) : docked('');
+    if (!cfg.autoBait || choice === 'none') return wpn ? doing('Docked', wpn) : docked('');
     if (backedOff('bait')) return docked('bait swap backing off', true);
-    if (cfg.dockedAction === 'gouda' || cfg.dockedAction === 'superbrie') {
-      // Only the selected cheese; no switching to the other one when it runs out.
-      const want = cfg.dockedAction;
-      if (s.baitKey === want) return wpn ? doing('Docked', wpn) : docked(armedText(s, BAITS[want].label));
-      if (s[want] > 0) return doing('Docked', { kind: 'bait', label: `Arm ${BAITS[want].label} (docked)`, run: () => armBait(want) });
-      parts.push(`out of ${BAITS[want].label}`);
+    if (BAITS[choice]) {
+      // Only the selected cheese; no switching to another one when it runs out.
+      const want = choice;
+      if (s.baitKey === want) {
+        if (wpn) return doing('Docked', wpn);
+        const luck = s.luckTarget && ctx.shipCharm.luckAction(s);   // Map mode: a docked boss (Cluttergrin)
+        return luck ? doing('Docked', luck) : docked(armedText(s, BAITS[want].label));
+      }
+      const keep = bait.keep;
+      if (s[want] > keep) return doing('Docked', { kind: 'bait', label: `Arm ${BAITS[want].label} (docked)`, run: () => armBait(want) });
+      if (want === 'bocconcini' && cfg.autoCraft) {
+        const c = craftDecision(s, ctx, want, keep + 2);
+        if (c.action) return doing('Docked', c.action);
+        parts.push(c.note);
+      } else parts.push(s[want] > 0 ? `${BAITS[want].label} at your Min` : `out of ${BAITS[want].label}`);
     }
     const premium = s.baitKey === 'swiss' || s.baitKey === 'bocconcini' || s.baitKey === 'romano';
-    if (s.bait.armed && (cfg.dockedAction === 'disarm' || premium)) {
+    if (s.bait.armed && (choice === 'disarm' || premium)) {
       return doing('Docked', { kind: 'bait', label: 'Disarm bait (docked)', run: () => disarmBait() });
     }
-    return docked(s.bait.armed ? 'bait idle' : 'disarmed');
+    return docked(s.bait.armed ? 'bait idle' : choice === 'disarm' && bait.reason ? `disarmed, ${bait.reason}` : 'disarmed');
   }
 
   // Intercepting a raid: raid setup, Bocconcini (armed or crafted), the weapon (Auto Trap), the raid charm.
@@ -960,19 +1314,9 @@
    * ------------------------------------------------------------------ */
   const RAID_KEY = 'mhCeruleanSkyport.raid.v1';
 
-  function loadRaidStore() {
-    try {
-      const d = JSON.parse(localStorage.getItem(RAID_KEY) || 'null');
-      if (d && typeof d === 'object') return Object.assign({ active: null, minluck: {} }, d);
-    } catch (e) { /* corrupt or unavailable */ }
-    return { active: null, minluck: {} };
-  }
-
-  function saveRaidStore() {
-    try { localStorage.setItem(RAID_KEY, JSON.stringify(raidStore)); } catch (e) { /* storage unavailable */ }
-  }
-
-  const raidStore = loadRaidStore();
+  const raidKV = jsonStore(RAID_KEY);
+  const raidStore = Object.assign({ active: null, minluck: {} }, raidKV.load());
+  const saveRaidStore = () => raidKV.save(raidStore);
   let gearCache = null;
 
   // The game's inventory reads as a promise of an item list: by class (with stats) or by item type.
@@ -1278,6 +1622,7 @@
     const own = Object.assign({ charm: null, pending: null }, storage.load());
     let note = '';         // last luck result, shown in the panel
     let checkedKey = null; // shipment + trap setup the luck check last ran for
+    let spareKey = null;   // stage + trap setup the spare charm check last ran for
 
     const owns = (name) => !!name && (name === own.charm || name === own.pending);
     const save = () => storage.save({ charm: own.charm, pending: own.pending });
@@ -1291,13 +1636,20 @@
     const wanted = (s) => config().luckCharmsNormal === 'always'
       || (config().luckCharmsNormal === 'bocconcini' && s.baitKey === 'bocconcini');
 
+    // Your charm: off only when the trap catches everything here without it.
+    async function spareStep(s) {
+      const r = await luck.spare();
+      note = r.note;
+      spareKey = setupKey(s);
+      log(`${r.removed ? '✔ ' : ''}Charm: ${note}`);
+    }
+
     async function luckStep(s) {
       const armed = trap.trinket();
       if (armed && !owns(armed)) {
         release();
-        note = `${armed} is yours, left alone`;
         checkedKey = setupKey(s);
-        log(`Shipment luck: ${note}`);
+        await spareStep(s);
         return;
       }
       note = await luck.apply((name) => { own.pending = name; save(); });
@@ -1337,6 +1689,15 @@
         } };
       },
 
+      // A charm you armed, docked or on a shipment (raids manage their own): once per stage and trap setup,
+      // removed when the luck without it reaches minluck (known minluck only). Shipment charms Off: never.
+      spareAction(s) {
+        const armed = trap.trinket();
+        if (!armed || owns(armed) || s.isIntercepting || raidActive() || config().luckCharmsNormal === 'off') return null;
+        if (spareKey === setupKey(s) || backedOff('luck')) return null;
+        return { kind: 'luck', label: `Charm check (${armed})`, done: '', run: () => spareStep(s) };
+      },
+
       // In flight with the right bait armed: a luck check when wanted and the setup changed since the last one.
       luckAction(s) {
         if (!wanted(s) || checkedKey === setupKey(s) || backedOff('luck')) return null;
@@ -1346,26 +1707,7 @@
   }
 
   const shipCharm = makeShipCharm({
-    storage: {
-      load() {
-        try {
-          const d = JSON.parse(localStorage.getItem(SHIP_CHARM_KEY) || 'null');
-          if (d && typeof d === 'object') return d;
-        } catch (e) { /* corrupt or unavailable */ }
-        // One-time move out of the raid store (1.0.3 development builds kept it there).
-        const moved = { charm: raidStore.shipCharm || null, pending: raidStore.shipCharmPending || null };
-        if ('shipCharm' in raidStore || 'shipCharmPending' in raidStore) {
-          try { localStorage.setItem(SHIP_CHARM_KEY, JSON.stringify(moved)); } catch (e) { /* storage unavailable */ }
-          delete raidStore.shipCharm;
-          delete raidStore.shipCharmPending;
-          saveRaidStore();
-        }
-        return moved;
-      },
-      save(d) {
-        try { localStorage.setItem(SHIP_CHARM_KEY, JSON.stringify(d)); } catch (e) { /* storage unavailable */ }
-      },
-    },
+    storage: jsonStore(SHIP_CHARM_KEY),
     trap: {
       trinket: () => (window.user || {}).trinket_name || null,
       signature: () => trapSignature(),
@@ -1375,7 +1717,15 @@
       async apply(onArm) {
         const gear = await getGear(true);
         const ml = await minluck.current((window.user || {}).trap_power_type_name);
-        return (await applyLuckCharm(ml.value, gear, ml.source, onArm)).note;
+        const r = await applyLuckCharm(ml.value, gear, ml.source, onArm);
+        return r.note;
+      },
+      async spare() {
+        const gear = await getGear(true);
+        const ml = await minluck.current((window.user || {}).trap_power_type_name);
+        const v = spareVerdict(armedGear(gear), ml);
+        if (v.remove) await disarmCharm();
+        return { removed: v.remove, note: v.note };
       },
     },
     config: () => cfg,
@@ -1397,13 +1747,14 @@
   function makeWeapon({ gear, trap, minluck, cache, config, charmMin, backedOff, log }) {
     const STANDARD = ['gouda', 'superbrie'];
     const PREMIUM = ['swiss', 'romano', 'bocconcini'];
-    const LABELS = { claw: 'Weapon check (curds)', law: 'Weapon check (shipment)', raid: 'Weapon check (raid)' };
+    const LABELS = { claw: 'Weapon check (curds)', law: 'Weapon check (shipment)', raid: 'Weapon check (raid)', boss: 'Weapon check (boss)' };
     let checkedKey = null;     // role (+ raid) and weapon the last check ran for
     const warned = new Set();  // "no weapon" lines, logged once each
 
     function role(s) {
       if (!config().autoTrap) return null;
       if (s.isIntercepting) return s.raid ? 'raid' : null;
+      if (s.luckTarget) return 'boss';   // Map mode: a Sky Commander, picked like a raid
       if (STANDARD.includes(s.baitKey)) return 'claw';
       if (PREMIUM.includes(s.baitKey)) return 'law';
       return null;
@@ -1418,14 +1769,15 @@
       return { weapon: law, reason: r === 'claw' ? 'no C.L.A.W. Machine, luckiest Law weapon' : 'luckiest Law weapon' };
     }
 
-    // Raids: { weapon, reason }, { measure: weapon } (arm it, read the Minluck tool next tick) or { none: types }.
-    async function pickRaid(raid, g) {
+    // Raids (and boss targets, `charms`: shipment luck charms on): { weapon, reason }, { measure: weapon } (arm it, read the
+    // Minluck tool next tick) or { none: types }.
+    async function pickRaid(raid, g, charms = config().luckCharmsRaid) {
       const allowed = raid.powerTypes.length ? raid.powerTypes : [trap.powerType()];
       // Best (highest-luck) weapon per allowed type, types ordered by that luck.
       const best = allowed.map((pt) => g.weapons.filter((w) => w.powerType === pt).sort((x, y) => y.luck - x.luck || y.power - x.power)[0])
         .filter(Boolean).sort((x, y) => y.luck - x.luck);
       if (!best.length) return { none: allowed.join('/') };
-      const topCharm = config().luckCharmsRaid ? Math.max(0, ...g.charms.filter((c) => c.qty > charmMin()).map((c) => c.luck)) : 0;
+      const topCharm = charms ? Math.max(0, ...g.charms.filter((c) => c.qty > charmMin()).map((c) => c.luck)) : 0;
       const cur = gear.armed(g);
       const baseLuck = cur.luck - (cur.weapon ? cur.weapon.luck : 0) - (cur.charm ? cur.charm.luck : 0);
       const ml = await minluck.forTypes(best.map((w) => w.powerType));
@@ -1447,11 +1799,12 @@
     }
 
     // Role (+ raid) and the trap signature: a raid pick depends on the other luck too (base, charm).
-    const key = (r, s) => `${r === 'raid' ? `raid:${s.raid.name}` : r}|${trap.signature()}`;
+    const key = (r, s) => `${r === 'raid' ? `raid:${s.raid.name}` : r === 'boss' ? `boss:${s.luckTarget.name}` : r}|${trap.signature()}`;
 
     async function check(r, s) {
       const g = await gear.list();
-      const p = r === 'raid' ? await pickRaid(s.raid, g) : pick(g.weapons, r);
+      const p = r === 'raid' ? await pickRaid(s.raid, g)
+        : r === 'boss' ? await pickRaid(s.luckTarget, g, config().luckCharmsNormal !== 'off') : pick(g.weapons, r);
       if (p && p.measure) {   // measured on the next check, with this weapon armed
         await trap.arm(p.measure.type, 'weapon', p.measure.name);
         return;
@@ -1634,15 +1987,7 @@
   }
 
   const base = makeBase({
-    storage: {
-      load() {
-        try { const d = JSON.parse(localStorage.getItem(BASE_KEY) || 'null'); if (d && typeof d === 'object') return d; } catch (e) { /* corrupt or unavailable */ }
-        return {};
-      },
-      save(d) {
-        try { localStorage.setItem(BASE_KEY, JSON.stringify(d)); } catch (e) { /* storage unavailable */ }
-      },
-    },
+    storage: jsonStore(BASE_KEY),
     gear: {
       async charge() {
         const list = await inventory(false, [DENTURE.type, DENTURE.charge]);
@@ -1664,6 +2009,168 @@
     backedOff: (kind) => backedOff(kind),
     log: (msg) => log(msg),
   });
+
+  // The Skyport map (Map mode): which map mice are left, the leave-last pick and Catch last mouse.
+  // sync(relic) takes user.quests.QuestRelicHunter every tick and fetches the map's mice only when the map or
+  // its caught count changes, or after a hunt (refresh()) (no timer: hidden tabs wake about once a minute). Only a Cerulean Skyport map
+  // counts (event maps are ignored). Map gone or nothing left: "Map complete", pick cleared, onComplete().
+  // A new map's first read: onNew() (Map mode takes it). Every read: onLoad() (the panel shows it at once).
+  // Seams: storage { load, save }, fetchMap(id) -> Promise<{ remaining: [names] }>, onComplete(), onNew(),
+  // onLoad(), log(msg).
+  function makeMap({ storage, fetchMap, onComplete, onNew, onLoad, log }) {
+    const SKYPORT_MAP = /^(rare )?cerulean skyport treasure map$/i;
+    // `picked`: a leave-last choice exists for this map (the suggestion or yours), so suggest() leaves it alone.
+    const own = Object.assign({ id: null, leaveLast: null, catchLast: false, picked: false }, storage.load());
+    let snap = null;       // { id, name, rare, remaining } from the last fetch
+    let present = false;   // the game lists a Skyport map (its mice may not have loaded yet)
+    let seen = null;       // map id + caught count the last fetch was for
+    let inflight = null;
+    let failedAt = 0;      // a failed read is tried again on the next catch, or after a minute
+    let fresh = false;     // a new map whose mice have not been read yet
+    const save = () => storage.save({ id: own.id, leaveLast: own.leaveLast, catchLast: own.catchLast, picked: own.picked });
+    function end() {
+      snap = null;
+      own.leaveLast = null;
+      own.catchLast = false;
+      own.picked = false;
+      save();
+      log('✔ Map complete');
+      onComplete();
+    }
+    return {
+      sync(relic) {
+        const m = ((relic && relic.maps) || []).find((x) => SKYPORT_MAP.test(x.name || ''));
+        present = !!m;
+        if (!m) {
+          seen = null;
+          if (snap) end();
+          return Promise.resolve();
+        }
+        const key = `${m.map_id}|${m.num_found}`;
+        if (key === seen && failedAt && Date.now() - failedAt > 60000) seen = null;
+        if (inflight || key === seen) return inflight || Promise.resolve();
+        seen = key;
+        if (String(own.id) !== String(m.map_id)) {   // the game sends the id as text or as a number
+          own.id = m.map_id;
+          snap = null;   // the old map's mice must not feed the new map's suggestion
+          own.leaveLast = null;
+          own.catchLast = false;
+          own.picked = false;
+          fresh = true;
+          save();
+        }
+        inflight = fetchMap(m.map_id)
+          .then((r) => {
+            failedAt = 0;
+            snap = { id: m.map_id, name: m.name, rare: !!m.is_rare, remaining: r.remaining };
+            if (!snap.remaining.length) end();
+            else if (fresh) { fresh = false; log(`Map: new ${snap.name}, ${snap.remaining.length} ${snap.remaining.length === 1 ? 'mouse' : 'mice'} left`); onNew(); }
+            onLoad();
+          })
+          .catch((e) => { failedAt = Date.now(); log(`Map read failed: ${(e && e.message) || e}`); })
+          .finally(() => { inflight = null; });
+        return inflight;
+      },
+      // The saved leave-last pick, still protected (it guards before the map's mice have loaded).
+      kept: () => (own.catchLast ? null : own.leaveLast),
+      // A Skyport map is listed but its mice have not loaded yet.
+      loading: () => present && !snap,
+      snapshot: () => (snap ? Object.assign({}, snap, { leaveLast: own.leaveLast, catchLast: own.catchLast }) : null),
+      setLeaveLast(name) {
+        own.leaveLast = name || null;
+        own.catchLast = false;
+        own.picked = true;
+        save();
+      },
+      // The planner's suggestion, taken once per map unless you already chose.
+      suggest(name) {
+        if (own.picked || !name) return;
+        own.leaveLast = name;
+        own.picked = true;
+        save();
+      },
+      catchLast() {
+        own.catchLast = true;
+        save();
+      },
+      // After a hunt: read the map again on the next sync (the caught count in user.quests can lag behind a catch).
+      refresh() {
+        seen = null;
+      },
+    };
+  }
+
+  const MAP_KEY = 'mhCeruleanSkyport.map.v1';
+  const map = makeMap({
+    storage: jsonStore(MAP_KEY),
+    // Read only: the map's mice, minus those any hunter on the map has caught.
+    async fetchMap(id) {
+      const body = new URLSearchParams({ sn: 'Hitgrab', hg_is_ajax: 1, uh: (window.user || {}).unique_hash || '', action: 'map_info', map_id: id });
+      const res = await fetch('/managers/ajax/users/treasuremap_v2.php', { method: 'POST', body, credentials: 'include' });
+      const m = (await res.json()).treasure_map;
+      if (!m || !m.goals) throw new Error('no map data');
+      const caught = new Set((m.hunters || []).flatMap((h) => (h.completed_goal_ids && h.completed_goal_ids.mouse) || []));
+      return { remaining: (m.goals.mouse || []).filter((x) => !caught.has(x.unique_id)).map((x) => x.name) };
+    },
+    onComplete: () => setFocus('autopilot'),
+    onNew: () => setFocus('map'),
+    onLoad: () => scheduleTick(300),
+    log: (msg) => log(msg),
+  });
+
+  function setFocus(focus) {
+    if (cfg.focus === focus) return;
+    cfg.focus = focus;
+    saveConfig();
+    if (panel) renderFocus();
+  }
+
+  // Map mode, every tick: the map snapshot and plan, the boss for the trap modules, the suggestion, the
+  // hand-back and the one-time log lines. Fills s.map / s.luckTarget and returns the plan for decide().
+  const waitText = (t, full = false) => {
+    const who = `${t.mice.map(shortName).join(', ')} waiting`;
+    if (t.wait === 'reserve') {
+      return `${who}: ${STAGE_SHORT[t.stage]} needs ${t.short.need} ${t.short.item} (Reserves)${full ? `, you have ${t.short.have}` : ''}`;
+    }
+    const keep = boccKeep();
+    return `${who}: no Bocconcini${keep ? ` above your Min (${keep})` : ''} and Auto Craft is off`;
+  };
+  function mapStep(s, u) {
+    map.sync((u.quests || {}).QuestRelicHunter);
+    s.map = map.snapshot();
+    if (s.map && cfg.focus === 'map') {   // suggested once you use Map mode: until then the Autopilot runs as set
+      const offered = mapPlan(s.map, s, cfg).suggest;
+      map.suggest(offered);
+      s.map = map.snapshot();
+    }
+    const plan = mapPlan(s.map, s, cfg, map.kept());
+    if (cfg.focus === 'map' && map.loading()) plan.loading = true;
+    s.luckTarget = bossTarget(plan, s);
+    rt.plan = plan;
+    // Bosses waiting for Bocconcini (Auto Craft off): said once when it starts, and when it is over.
+    const wait = plan.active && plan.target && plan.target.wait ? waitText(plan.target) : '';
+    if (wait !== (rt.mapWait || '')) {
+      const was = rt.mapWait;
+      rt.mapWait = wait;   // before log(): logging redraws the panel
+      if (wait) log(`⚠ Map: ${wait}`);
+      // Only when Map mode goes on hunting (not when it stops: hand-back, Focus Autopilot, map done).
+      else if (was && plan.active && !plan.handBack && plan.target) log(`✔ Map: wait over, ${plan.target.earn ? `earning raid intel for ${shortName(plan.target.earn)}` : `hunting ${plan.target.mice.map(shortName).join(', ')}`}`);
+    }
+    if (!plan.active) return plan;
+    for (const u2 of plan.unhuntable) {
+      const line = `Map: ${u2.mouse} skipped (${u2.why})`;
+      if (!rt.mapWarned.has(line)) { rt.mapWarned.add(line); log(line); }
+    }
+    if (plan.handBack) {
+      setFocus('autopilot');
+      const left = plan.unhuntable.map((x) => x.mouse);
+      log(`✔ Map: back to the Autopilot${s.map.leaveLast ? `, ${s.map.leaveLast} left for last` : ''}${left.length ? ` · catch by hand: ${left.join(', ')}` : ''}`);
+      rt.plan = mapPlan(s.map, s, cfg, map.kept());
+      s.luckTarget = null;
+      return rt.plan;
+    }
+    return plan;
+  }
 
   async function startRaid(raid) {
     let view = $1(SEL.raidDialog);
@@ -1828,7 +2335,6 @@
     }
   }
 
-  const SHIP_SHORT = { gas_shipment: 'Gas', cloudstone_shipment: 'Cloudstone', spice_shipment: 'Spice' };
   try { localStorage.removeItem('mhCeruleanSkyport.flights.v1'); } catch (e) { /* old intel-tracker data */ }
 
   /* ------------------------------------------------------------------ *
@@ -1836,11 +2342,9 @@
    * ------------------------------------------------------------------ */
   const EVENTS_KEY = 'mhCeruleanSkyport.events.v1';
   const LOOT = [['debris', 'Debris'], ['gas', 'Gas'], ['cloudstone', 'Cloudstone'], ['ingot', 'Ingot'], ['spice', 'Spice'], ['cannonball', 'Cannonballs']];
-  const events = (() => {
-    try { return Object.assign({ ship: null, raid: null, problems: {} }, JSON.parse(localStorage.getItem(EVENTS_KEY) || 'null')); }
-    catch (e) { return { ship: null, raid: null, problems: {} }; }
-  })();
-  const saveEvents = () => { try { localStorage.setItem(EVENTS_KEY, JSON.stringify(events)); } catch (e) { /* storage unavailable */ } };
+  const eventsKV = jsonStore(EVENTS_KEY);
+  const events = Object.assign({ ship: null, raid: null, problems: {} }, eventsKV.load());
+  const saveEvents = () => eventsKV.save(events);
 
   function lootSnapshot(s) {
     const items = (getQuest() || {}).items || {};
@@ -1925,6 +2429,7 @@
       try { trackEvents(s, u); } catch (e) { console.warn(`[${SCRIPT}] events`, e); }
       shipCharm.sync();
       raids.sync(s);
+      const plan = mapStep(s, u);
       if (u.has_puzzle) { flushChain(); rt.status = { kind: 'err', lead: "King's Reward", detail: 'paused until it is solved' }; return; }
 
       const wait = rt.cooldown - (Date.now() - rt.lastAction);
@@ -1935,7 +2440,8 @@
         scheduleTick(wait + 100);
         return;
       }
-      const p = decide(s, { cfg, backedOff, lastCraft: rt.lastCraft, now: Date.now(), shipCharm, raids, weapon, base });
+      const p = decide(s, { cfg, backedOff, lastCraft: rt.lastCraft, now: Date.now(), shipCharm, raids, weapon, base, plan,
+        protect: plan ? plan.protect : null });
       rt.status = planStatus(p, cfg.dryRun);
       if (!p.action || cfg.dryRun) flushChain();   // the chain of steps is over
       if (p.action && !cfg.dryRun) {
@@ -1969,10 +2475,26 @@
 #${PANEL_ID}.mhcs-collapsed .mhcs-body{display:none;}
 #${PANEL_ID} .mhcs-toggles{display:grid;grid-template-columns:1fr 1fr;gap:0 8px;}
 #${PANEL_ID} .mhcs-body{padding:8px 10px 10px;max-height:calc(100vh - 60px);overflow:auto;}
-#${PANEL_ID}{--ok:#56d364;--idle:#8b93a3;--pause:#e3b341;--work:#58a6ff;--err:#ff7b72;}
+#${PANEL_ID}{--ok:#56d364;--idle:#8b93a3;--pause:#e3b341;--work:#58a6ff;--err:#ff7b72;--map:#d2a8ff;}
+#${PANEL_ID} .mhcs-focus{display:grid;grid-template-columns:1fr 1fr;gap:2px;padding:2px;margin:0 0 7px;background:#11151b;border:1px solid #3a4150;border-radius:6px;}
+#${PANEL_ID} .mhcs-focus button{border:0;border-radius:4px;padding:3px 6px;background:none;color:#8b93a3;font:inherit;font-weight:600;cursor:pointer;white-space:nowrap;}
+#${PANEL_ID} .mhcs-focus button:hover:not(:disabled){color:#e6e9ef;}
+#${PANEL_ID} .mhcs-focus button:focus-visible{outline:1px solid #9ecbff;outline-offset:-1px;}
+#${PANEL_ID} .mhcs-focus button:disabled{opacity:.45;cursor:default;}
+#${PANEL_ID} .mhcs-focus [data-focus=autopilot][aria-checked=true]{background:#252b36;color:#9ecbff;}
+#${PANEL_ID} .mhcs-focus [data-focus=map][aria-checked=true]{background:color-mix(in srgb,var(--map) 18%,transparent);color:var(--map);}
+#${PANEL_ID} .mhcs-focus span{font-weight:400;}
+#${PANEL_ID}.mhcs-mapmode .mhcs-head{box-shadow:inset 3px 0 0 var(--map);}
+#${PANEL_ID} .mhcs-hmap{display:none;flex:none;margin:0 8px 0 6px;font-size:11px;font-weight:600;color:var(--map);white-space:nowrap;}
+#${PANEL_ID}.mhcs-collapsed.mhcs-mapmode .mhcs-hmap{display:inline;}
+#${PANEL_ID}:not(.mhcs-mapmode):not(.mhcs-protect) .mhcs-mapsec,#${PANEL_ID}:not(.mhcs-mapmode) .mhcs-maponly{display:none;}
 #${PANEL_ID} .mhcs-status{display:flex;gap:7px;align-items:baseline;color:#aab2c0;margin-bottom:6px;}
 #${PANEL_ID} .mhcs-status b{color:#e6e9ef;font-weight:600;}
+#${PANEL_ID} .mhcs-mode{display:inline-block;margin-right:5px;padding:0 6px;border-radius:999px;font-size:10.5px;font-weight:600;line-height:16px;white-space:nowrap;color:#9ecbff;background:color-mix(in srgb,#9ecbff 12%,transparent);}
+#${PANEL_ID} .mhcs-mode.mhcs-mode-map{color:var(--map);background:color-mix(in srgb,var(--map) 16%,transparent);}
 #${PANEL_ID} .mhcs-status.mhcs-err,#${PANEL_ID} .mhcs-status.mhcs-err b{color:var(--err);}
+#${PANEL_ID} .mhcs-mapnow{margin:-3px 0 7px 15px;font-size:11px;line-height:1.35;color:var(--map);}
+#${PANEL_ID} .mhcs-mapnow:empty{display:none;}
 #${PANEL_ID} .mhcs-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--c,var(--idle));transform:translateY(-1px);box-shadow:0 0 0 3px color-mix(in srgb,var(--c,var(--idle)) 18%,transparent);}
 #${PANEL_ID}.mhcs-away .mhcs-body > :not(.mhcs-status){display:none;}
 #${PANEL_ID}.mhcs-away .mhcs-status{margin-bottom:0;}
@@ -1985,19 +2507,14 @@
 #${PANEL_ID} .mhcs-low{color:#ff7b72;}
 #${PANEL_ID} .mhcs-sec{border-top:1px solid #303747;padding-top:6px;margin-top:6px;}
 #${PANEL_ID} label{display:flex;align-items:center;gap:6px;margin:3px 0;color:#e6e9ef !important;font:inherit;}
-#${PANEL_ID} label.mhcs-row{justify-content:space-between;}
-#${PANEL_ID} label.mhcs-stack{flex-direction:column;align-items:stretch;gap:3px;}
-#${PANEL_ID} label.mhcs-stack select{max-width:none;width:100%;}
 #${PANEL_ID} .mhcs-reset{display:block;margin:8px 0 0 auto;background:none;border:0;padding:0;color:#8b93a3;font:inherit;font-size:11px;text-decoration:underline;cursor:pointer;}
 #${PANEL_ID} .mhcs-reset:hover,#${PANEL_ID} .mhcs-reset.mhcs-armed{color:var(--err);}
 #${PANEL_ID} .mhcs-line{display:flex;align-items:center;gap:6px;margin:3px 0;}
 #${PANEL_ID} .mhcs-line label{margin:0;}
 #${PANEL_ID} .mhcs-line select{flex:1;min-width:0;max-width:none;}
 #${PANEL_ID} .mhcs-lbl{flex:none;width:62px;}
-#${PANEL_ID} .mhcs-lbl.mhcs-gap{width:auto;}
-#${PANEL_ID} .mhcs-gap{margin-left:4px;}
+#${PANEL_ID} .mhcs-mapsec .mhcs-lbl{width:84px;}
 #${PANEL_ID} .mhcs-grow{flex:1;min-width:0;margin:0;}
-#${PANEL_ID} .mhcs-lbl.mhcs-gap{margin-left:0;}
 #${PANEL_ID} .mhcs-mini{flex:none;display:flex;align-items:center;gap:4px;color:#aab2c0;}
 #${PANEL_ID} .mhcs-mini input[type=number]{width:42px;}
 #${PANEL_ID} .mhcs-res3{display:grid;grid-template-columns:repeat(3,1fr);gap:0 8px;}
@@ -2008,6 +2525,12 @@
 #${PANEL_ID}.mhcs-show-base .mhcs-hint.mhcs-base{display:block !important;}
 #${PANEL_ID}.mhcs-show-base .mhcs-line.mhcs-base{display:flex !important;}
 #${PANEL_ID} .mhcs-hint{color:#8b93a3;font-size:11px;line-height:1.35;margin:2px 0 4px;}
+#${PANEL_ID} .mhcs-hint:empty{display:none;}
+#${PANEL_ID} .mhcs-warn-hint{color:var(--pause);}
+#${PANEL_ID} .mhcs-btn{display:block;width:100%;margin:6px 0 2px;padding:3px 8px;background:#252b36;color:#e6e9ef;border:1px solid #4a5263;border-radius:4px;font:inherit;cursor:pointer;}
+#${PANEL_ID} .mhcs-btn:hover{border-color:#9ecbff;color:#9ecbff;}
+#${PANEL_ID} .mhcs-btn[hidden]{display:none;}
+#${PANEL_ID} .mhcs-btn[aria-disabled="true"]{opacity:.45;cursor:default;border-color:#4a5263;color:#e6e9ef;}
 #${PANEL_ID} .mhcs-subhead{color:#9ecbff;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;margin:10px 0 4px;padding-bottom:2px;border-bottom:1px solid #303747;}
 #${PANEL_ID} .mhcs-subhead:first-of-type{margin-top:4px;}
 #${PANEL_ID} .mhcs-pause{flex:none;margin-right:6px;padding:1px 8px;height:20px;border-radius:999px;cursor:pointer;font:600 11px/16px -apple-system,Segoe UI,Roboto,Arial,sans-serif;white-space:nowrap;border:1px solid var(--pause);background:color-mix(in srgb,var(--pause) 18%,transparent);color:var(--pause);}
@@ -2039,9 +2562,14 @@
   ];
 
   const HTML = `
-<div class="mhcs-head"><span class="mhcs-title">☁ ${SCRIPT}</span><span class="mhcs-hstate"><i class="mhcs-dot"></i><span data-f="hlead"></span></span><button class="mhcs-pause" type="button" data-a="pause" data-tip="Paused: shows what it would do, without acting."></button><button class="mhcs-min" type="button" title="Minimize">–</button></div>
+<div class="mhcs-head"><span class="mhcs-title">☁ ${SCRIPT}</span><span class="mhcs-hmap" data-f="hmap"></span><span class="mhcs-hstate"><i class="mhcs-dot"></i><span data-f="hlead"></span></span><button class="mhcs-pause" type="button" data-a="pause" data-tip="Paused: shows what it would do, without acting."></button><button class="mhcs-min" type="button" title="Minimize">–</button></div>
 <div class="mhcs-body">
+  <div class="mhcs-focus" role="radiogroup" aria-label="Focus" data-tip="Map: clears your Skyport map with your Settings, then hands back to the Autopilot.">
+    <button type="button" role="radio" data-focus="autopilot">Autopilot</button>
+    <button type="button" role="radio" data-focus="map">Map<span data-f="focusLeft"></span></button>
+  </div>
   <div class="mhcs-status"><i class="mhcs-dot"></i><span data-f="status"></span></div>
+  <div class="mhcs-mapnow mhcs-maponly" data-f="mapNow" aria-live="polite"></div>
   <details class="mhcs-sec" data-fold="showResources"><summary>Resources</summary>
 ${RESOURCE_GROUPS.map(([group, items]) => `  <div class="mhcs-group">${group}</div>
   <div class="mhcs-res">${items.map(([key, name, img]) =>
@@ -2052,6 +2580,14 @@ ${RESOURCE_GROUPS.map(([group, items]) => `  <div class="mhcs-group">${group}</d
 ${TOGGLES.map(([key, text, tip]) => `    <label data-tip="${tip}"><input type="checkbox" data-c="${key}"> ${text}</label>
 `).join('')}    </div>
   </div>
+  <details class="mhcs-sec mhcs-mapsec" data-fold="showMap"><summary>Map</summary>
+    <div class="mhcs-hint" data-f="mapStatus"></div>
+    <div class="mhcs-line" data-tip="Left uncaught (and kept safe) until you catch it."><span class="mhcs-lbl">Leave last</span>
+      <select data-m="leaveLast"></select></div>
+    <div class="mhcs-hint mhcs-warn-hint" data-f="mapCaution"></div>
+    <div class="mhcs-hint mhcs-maponly" data-f="mapCraft"></div>
+    <button class="mhcs-btn" type="button" data-a="catchLast" data-tip="">Catch last mouse</button>
+  </details>
   <details class="mhcs-sec" data-fold="showSettings"><summary>Settings</summary>
     <div class="mhcs-subhead">Bait</div>
     <div class="mhcs-line" data-tip="Cheese on shipments."><span class="mhcs-lbl">Shipment</span>
@@ -2204,6 +2740,7 @@ ${TOGGLES.map(([key, text, tip]) => `    <label data-tip="${tip}"><input type="c
       showBaitMode();
     };
     syncInputs();
+    renderFocus();
     for (const el of panel.querySelectorAll('[data-c]')) {
       const key = el.dataset.c;
       el.addEventListener('change', () => {
@@ -2237,6 +2774,34 @@ ${TOGGLES.map(([key, text, tip]) => `    <label data-tip="${tip}"><input type="c
       scheduleTick(300);
     });
 
+    // Focus: Autopilot or Map.
+    for (const btn of panel.querySelectorAll('[data-focus]')) {
+      btn.addEventListener('click', () => {
+        if (cfg.focus === btn.dataset.focus) return;
+        setFocus(btn.dataset.focus);
+        if (cfg.focus === 'map') panel.querySelector('.mhcs-mapsec').open = true;   // the leave-last pick is the first thing to check
+        log(`Focus: ${btn.dataset.focus === 'map' ? 'Map' : 'Autopilot'}`);
+        rt.backoff = {};
+        scheduleTick(300);
+      });
+    }
+
+    // Map: the leave-last pick (one mouse, or none) and Catch last mouse.
+    panel.querySelector('[data-m="leaveLast"]').addEventListener('change', (e) => {
+      map.setLeaveLast(e.target.value || null);
+      log(e.target.value ? `Map: ${e.target.value} left for last` : 'Map: no mouse left for last');
+      scheduleTick(300);
+    });
+    panel.querySelector('[data-a="catchLast"]').addEventListener('click', () => {
+      const snap = map.snapshot();
+      if (!catchReady(snap)) return;   // greyed: its tooltip says why
+      map.catchLast();
+      setFocus('map');
+      log(`Map: catching ${snap.leaveLast} now`);
+      rt.backoff = {};
+      scheduleTick(300);
+    });
+
     const resetBtn = panel.querySelector('[data-a="reset"]');
     let resetTimer = null;
     resetBtn.addEventListener('click', () => {
@@ -2265,10 +2830,22 @@ ${TOGGLES.map(([key, text, tip]) => `    <label data-tip="${tip}"><input type="c
     const { kind, lead, detail } = rt.status;
     const line = panel.querySelector('[data-f="status"]');
     line.textContent = '';
+    // The mode in its colour; Map waiting adds why (the line then shows what is farmed meanwhile).
+    const plan = rt.plan;
+    const onMap = !!(plan && plan.active);
+    const wait = onMap && plan.target && plan.target.wait ? plan.target : null;
+    const tag = document.createElement('span');
+    tag.className = `mhcs-mode${onMap ? ' mhcs-mode-map' : ''}`;
+    tag.textContent = onMap ? (wait ? 'Map · waiting' : 'Map') : 'Autopilot';
+    if (wait) tag.title = waitText(wait, true);
+    line.appendChild(tag);
     const b = document.createElement('b');
     b.textContent = lead;
     line.appendChild(b);
     if (detail) line.appendChild(document.createTextNode(` · ${detail}`));
+    // The map's line under it: what this stage does for the map and what comes next (or why it waits).
+    const now = mapActivity(plan, readState() || {});
+    panel.querySelector('[data-f="mapNow"]').textContent = now === null ? waitText(wait || plan.target, true) : now;
     line.parentNode.classList.toggle('mhcs-err', kind === 'err');
     for (const dot of panel.querySelectorAll('.mhcs-dot')) dot.style.setProperty('--c', `var(--${kind})`);
     panel.querySelector('[data-f="hlead"]').textContent = lead;
@@ -2305,6 +2882,7 @@ ${TOGGLES.map(([key, text, tip]) => `    <label data-tip="${tip}"><input type="c
     panel.classList.toggle('mhcs-away', !s);   // away from Cerulean Skyport: status line only
     if (!s) return;
     set('baseHint', base.hint());
+    renderMap(s);
 
     const low = {
       debris: s.debris < toNum(cfg.minDebris),
@@ -2322,6 +2900,80 @@ ${TOGGLES.map(([key, text, tip]) => `    <label data-tip="${tip}"><input type="c
     }
   }
 
+  // The Map section: which map, what is next, the leave-last pick (its options follow the remaining mice)
+  // and the caution when the Bait setting would attract the leave-last mouse.
+  // The Focus switch, the violet header edge and the folded header's Map tag.
+  function renderFocus() {
+    const snap = map.snapshot();
+    const onMap = cfg.focus === 'map';
+    const left = snap ? ` · ${snap.remaining.length} left` : '';
+    for (const btn of panel.querySelectorAll('[data-focus]')) btn.setAttribute('aria-checked', String(btn.dataset.focus === cfg.focus));
+    const mapBtn = panel.querySelector('[data-focus="map"]');
+    mapBtn.disabled = !snap && !onMap;
+    mapBtn.title = snap ? '' : 'No Skyport map active';
+    panel.querySelector('[data-f="focusLeft"]').textContent = left;
+    panel.querySelector('[data-f="hmap"]').textContent = snap ? `Map · ${snap.remaining.length}` : 'Map';
+    panel.classList.toggle('mhcs-mapmode', onMap);
+    // Autopilot: the Map section only while a leave-last mouse is kept safe (for Catch last mouse).
+    panel.classList.toggle('mhcs-protect', !!(snap && snap.leaveLast && !snap.catchLast));
+  }
+
+  // The leave-last mouse is the only one left on the map (Catch last mouse can be pressed).
+  const catchReady = (snap) => !!(snap && snap.leaveLast && !snap.catchLast && snap.remaining.length === 1 && snap.remaining[0] === snap.leaveLast);
+
+  function renderMap(s) {
+    renderFocus();
+    const snap = map.snapshot();
+    const plan = rt.plan;
+    const set = (f, v) => { const el = panel.querySelector(`[data-f="${f}"]`); if (el) el.textContent = v; };
+    // What Map mode is doing shows under the status line; here only the map itself.
+    set('mapStatus', snap ? `${snap.rare ? 'Rare map' : 'Map'}: ${snap.remaining.length} left` : 'No Skyport map active.');
+
+    const sel = panel.querySelector('[data-m="leaveLast"]');
+    // Only mice the Stage bait policy can keep safe; your current pick always stays listed.
+    const names = snap ? snap.remaining.filter((m) => canProtect(m) || m === snap.leaveLast) : [];
+    const want = ['', ...names].join('|');
+    if (sel.dataset.opts !== want) {
+      sel.dataset.opts = want;
+      sel.textContent = '';
+      for (const n of ['', ...names]) {
+        const o = document.createElement('option');
+        o.value = n;
+        o.textContent = n ? `${shortName(n)}${plan && plan.suggest === n ? ' (suggested)' : ''}` : 'None';
+        if (n) o.title = n;
+        sel.appendChild(o);
+      }
+    }
+    sel.value = snap && snap.leaveLast && names.includes(snap.leaveLast) ? snap.leaveLast : '';
+    sel.disabled = !snap;
+    // Catch last mouse: shown from the moment a map is read, usable only once the leave-last mouse is all that's left
+    // (aria-disabled, not disabled, so the tooltip saying why still shows).
+    const catchBtn = panel.querySelector('[data-a="catchLast"]');
+    catchBtn.hidden = !snap || snap.catchLast;
+    catchBtn.setAttribute('aria-disabled', String(!catchReady(snap)));
+    if (snap && !snap.catchLast) {
+      const others = snap.remaining.filter((m) => m !== snap.leaveLast).length;
+      catchBtn.dataset.tip = !snap.leaveLast ? 'Pick a mouse under Leave last first.'
+        : others ? `Available once ${shortName(snap.leaveLast)} is the only mouse left (${others} other${others === 1 ? '' : 's'} to catch first).`
+          : `Only ${shortName(snap.leaveLast)} is left: hunt it now.`;
+    }
+
+    // Only in Map mode: what protection overrides for the leave-last mouse (the Stage bait policy's cautions).
+    const protect = snap && snap.leaveLast && !snap.catchLast ? snap.leaveLast : null;
+    const caution = cfg.focus === 'map' ? [...baitCautions(s, cfg, protect), ...mapToggles(snap, cfg)].join(' ') : '';
+    set('mapCaution', caution);
+    // What Map mode does about Bocconcini for the bosses.
+    const craft = panel.querySelector('[data-f="mapCraft"]');
+    const keep = boccKeep();
+    craft.textContent = cfg.autoCraft
+      ? (keep ? `Bosses use Bocconcini above your Min (${keep}). Auto Craft makes 2 more at the Min.` : 'Bosses use Bocconcini. Auto Craft makes 2 when you run out.')
+      : (keep ? `Auto Craft is off: bosses wait while Bocconcini is at your Min (${keep}).` : 'Auto Craft is off: bosses wait when you run out of Bocconcini.');
+    craft.classList.toggle('mhcs-warn-hint', !cfg.autoCraft);
+    const fresh = caution && rt.caution !== caution;
+    rt.caution = caution;   // before log(): logging redraws the panel, which comes back here
+    if (fresh) log(`⚠ ${caution}`);
+  }
+
   /* ------------------------------------------------------------------ *
    * Boot
    * ------------------------------------------------------------------ */
@@ -2332,7 +2984,7 @@ ${TOGGLES.map(([key, text, tip]) => `    <label data-tip="${tip}"><input type="c
     if ($ && $.fn) {
       $(document).ajaxComplete((ev, xhr, settings) => {
         const url = (settings && settings.url) || '';
-        if (/turn\.php/i.test(url)) { base.noteHunt(); if (cfg.dentureBase === 'off' && cfg.showResources) base.refresh(); }
+        if (/turn\.php/i.test(url)) { base.noteHunt(); map.refresh(); if (cfg.dentureBase === 'off' && cfg.showResources) base.refresh(); }
         if (/turn\.php|changetrap\.php/i.test(url)) scheduleTick(1500);
         else if (/skyport|cerulean|craft|convert|page\.php/i.test(url)) scheduleTick(2500);
         updateUI();
