@@ -680,6 +680,53 @@
     }
     return type;
   }
+
+  // Snowball Showdown: the board's shapes found so far, from the legend.
+  function showdownFound(game) {
+    const rewards = (game && game.rewards) || [];
+    return { found: rewards.filter((r) => r.status === 'complete').length, total: rewards.length };
+  }
+
+  // Snowball Showdown: the cell value to throw at, or null. Every placement (every rotation) of each
+  // shape not found yet that touches no miss and no finished cell counts for its open cells; with open
+  // hits, only placements over them count, 20x per hit covered, so a shape is finished before searching
+  // on. Busiest cell wins, ties go to the centre (simulated: 32 throws on a 4 shape board).
+  function showdownPick(game) {
+    if (!game || !game.is_active || game.is_complete || !game.board_rows) return null;
+    const rows = game.board_rows.length;
+    const cols = game.board_rows[0].data.length;
+    const cells = game.board_rows.flatMap((r) => r.data);
+    const st = cells.map((c) => c.status);
+    const open = st.includes('hit');
+    const score = new Array(cells.length).fill(0);
+    const shapes = {};
+    for (const v of Object.values(game.possible_shapes || {})) shapes[v.type] = v;
+    for (const r of game.rewards || []) {
+      if (r.status === 'complete' || !shapes[r.type]) continue;
+      for (const map of Object.values(shapes[r.type].maps || {})) {
+        const pts = [];
+        map.forEach((line, y) => line.forEach((on, x) => { if (on) pts.push([y, x]); }));
+        const h = map.length;
+        const w = Math.max(...map.map((line) => line.length));
+        for (let y0 = 0; y0 + h <= rows; y0++) {
+          for (let x0 = 0; x0 + w <= cols; x0++) {
+            const idx = pts.map(([y, x]) => (y0 + y) * cols + x0 + x);
+            if (idx.some((i) => st[i] === 'miss' || st[i] === 'complete')) continue;
+            const hits = idx.filter((i) => st[i] === 'hit').length;
+            const weight = open ? (hits ? 20 ** hits : 0) : 1;
+            if (weight) for (const i of idx) if (st[i] === 'available') score[i] += weight;
+          }
+        }
+      }
+    }
+    const away = (i) => Math.abs(Math.floor(i / cols) - (rows - 1) / 2) + Math.abs((i % cols) - (cols - 1) / 2);
+    let best = -1;
+    for (let i = 0; i < cells.length; i++) {
+      if (st[i] !== 'available') continue;
+      if (best < 0 || score[i] > score[best] || (score[i] === score[best] && away(i) < away(best))) best = i;
+    }
+    return best < 0 ? null : cells[best].value;
+  }
   // #endregion decision
 
   /* ------------------------------------------------------------------ *
