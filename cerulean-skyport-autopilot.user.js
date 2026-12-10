@@ -50,6 +50,9 @@
   const LOG_MAX = 20;                // log lines kept
   const LOG_KEY = 'mhCeruleanSkyport.log.v1';   // kept across page refreshes
   const FALLBACK_LUCK = 100;         // luck target when minluck can't be worked out
+  // Chrome Base farm: the Chrome Base rolls an armed Chrome Charm up into the next tier (Super, Extreme, Ultimate).
+  const CHROME = { base: 'Chrome Base', baseType: 'cerulean_chrome_base', charm: 'Chrome Charm', charmType: 'chrome_trinket' };
+  const CHROME_CHARMS = /^(Super |Extreme |Ultimate )?Chrome Charm$/;
 
   // Mouse power and effectiveness (% per power type, POWER_TYPES order) for Cerulean Skyport and its raid
   // locations. Copied from the "MH - Minluck & CRE tool" data (Chromatical, tsitu, selianth's minluck
@@ -329,6 +332,7 @@
     cannonKeep: 25,           // Cannonballs kept for raids (shipments only fire above this)
     dentureBase: 'off',       // Signature Series Denture Base: 'off' | 'raid' | 'ship' (raids + shipments) | 'always'
     toothletMin: 0,           // keep at least this many Toothlets (0 = use them all)
+    chromeBase: 'off',        // Chrome Base farm: 'off' | 'skull' (Chrome Skull every 300 hunts) | 'charm' (Skull + Chrome Charm upgrades)
     basePrefer: 'charm',      // raids: 'charm' (charm first, Denture only if no charm is enough: saves Toothlets) | 'denture' (Denture first, saves charms)
     dryRun: true,            // Pause: log decisions without acting (click the Pause button to go live)
     minimized: false,
@@ -749,6 +753,39 @@
     return { remove: false, note: `${cur.charm.name} is yours, kept (${luck})` };
   }
 
+  // Chrome Base farm, the trap for a known minluck worked out from stats before anything is armed. `mode` 'charm'
+  // (Skull + charm): Chrome Base + Chrome Charm, else your luckiest base + Chrome Charm, else the luckiest base + the
+  // lowest charm that covers the rest. 'skull': Chrome Base + the lowest charm that covers it (none when none is
+  // needed), else the luckiest base + that charm. Min held applies; when nothing covers it, the luckiest charm.
+  // `cur`: { luck, base, charm } as armed ({ name, luck } or null); `bases`: [{ type, name, luck }], the Denture at its
+  // charged luck and only where Auto Base allows it. Returns { base, charm, luck, enough } (charm null: none needed).
+  function farmPlan(cur, bases, charms, ml, mode = 'charm') {
+    const rest = cur.luck - (cur.base ? cur.base.luck : 0) - (cur.charm ? cur.charm.luck : 0);
+    const plan = (base, charm, enough) => ({ base, charm, luck: rest + (base ? base.luck : 0) + (charm ? charm.luck : 0), enough });
+    const chromeBase = bases.find((b) => b.name === CHROME.base) || null;
+    const best = bases.slice().sort((a, b) => b.luck - a.luck || (b.name === CHROME.base) - (a.name === CHROME.base))[0] || null;
+    // The lowest charm that covers the gap on `base`: { charm, enough }, charm null when no charm is needed.
+    const charmFor = (base) => {
+      const need = ml - plan(base, null).luck;
+      if (need <= 0) return { charm: null, enough: true };
+      const pick = chooseCharm(charms, need);
+      return pick ? { charm: pick.charm, enough: pick.enough } : { charm: null, enough: false };
+    };
+    if (mode === 'skull') {
+      if (chromeBase) {
+        const c = charmFor(chromeBase);
+        if (c.enough) return plan(chromeBase, c.charm, true);
+      }
+      const c = charmFor(best);
+      return plan(best, c.charm, c.enough);
+    }
+    const chromeCharm = charms.find((c) => c.name === CHROME.charm) || null;
+    if (chromeBase && chromeCharm && plan(chromeBase, chromeCharm).luck >= ml) return plan(chromeBase, chromeCharm, true);
+    if (chromeCharm && plan(best, chromeCharm).luck >= ml) return plan(best, chromeCharm, true);
+    const pick = chooseCharm(charms, ml - plan(best, null).luck);
+    return pick ? plan(best, pick.charm, pick.enough) : plan(best, chromeCharm, false);
+  }
+
   function backedOff(kind) {
     return (rt.backoff[kind] || 0) > Date.now();
   }
@@ -1075,10 +1112,11 @@
   }
   const routeFor = (s, ctx) => (ctx.plan && ctx.plan.active ? mapRoute(s, ctx, ctx.plan) : autopilotRoute(s, ctx));
 
-  // The trap step: base first (the Denture Base's luck changes the weapon and charm picks), then the weapon.
-  const trapStep = (s, ctx) => ctx.base.action(s) || ctx.weapon.action(s);
+  // The trap step: the Chrome Base farm back on when no luck check needs more, then the base (the Denture Base's
+  // luck changes the weapon and charm picks), then the weapon.
+  const trapStep = (s, ctx) => ctx.farm.homeAction(s) || ctx.base.action(s) || ctx.weapon.action(s);
 
-  // ctx: { cfg, backedOff(kind), lastCraft, now, shipCharm, raids, weapon, base, plan, protect } (the live objects in
+  // ctx: { cfg, backedOff(kind), lastCraft, now, shipCharm, raids, weapon, base, farm, plan, protect } (the live objects in
   // tick(), fakes in tests). `protect`: the leave-last mouse the Stage bait policy keeps safe, or null.
   // Whatever the stage decides, a decision without an action still gets the trap step (base, then weapon), so
   // no branch (out of cheese, bait idle, backing off…) can leave the trap unchecked. Steps that depend on the
@@ -1479,7 +1517,8 @@
   // Charm choice for the current setup; returns a short note for the panel.
   // Returns { note, short }: `short` when even the chosen charm (or no charm above the minimum) leaves the
   // luck below minluck.
-  async function applyLuckCharm(minluck, gear, source, onArm) {
+  // `extra`: luck the Denture adds when Charm first arms it because no charm is enough (raids; 0 otherwise).
+  async function applyLuckCharm(minluck, gear, source, onArm, extra = 0) {
     const cur = armedGear(gear);
     const luckNoCharm = cur.luck - (cur.charm ? cur.charm.luck : 0);
     const need = minluck - luckNoCharm;
@@ -1488,22 +1527,31 @@
       if (cur.charm && cur.charm.luck > 0) await disarmCharm();
       return { note: `luck ${luckNoCharm}/${minluck}, no charm needed${src}`, short: false };
     }
-    const pick = chooseCharm(gear.charms, need);
+    let pick = chooseCharm(gear.charms, need);
+    const denture = extra > 0 && (!pick || !pick.enough);
+    if (denture) {
+      if (need <= extra) {
+        if (cur.charm && cur.charm.luck > 0) await disarmCharm();
+        return { note: `luck ${luckNoCharm + extra}/${minluck} with the ${DENTURE.short}, no charm needed${src}`, short: true };
+      }
+      pick = chooseCharm(gear.charms, need - extra) || pick;
+    }
     if (!pick) return { note: `luck ${luckNoCharm}/${minluck}, no luck charm above ${charmMin()}${src}`, short: true };
     if (!cur.charm || cur.charm.name !== pick.charm.name) {
       if (onArm) onArm(pick.charm.name);
       await armGear(pick.charm.type, 'trinket', pick.charm.name);
     }
-    return { note: `${pick.charm.name} +${pick.charm.luck} → luck ${luckNoCharm + pick.charm.luck}/${minluck}${pick.enough ? '' : ' (not guaranteed)'}${src}`,
-      short: !pick.enough };
+    const total = luckNoCharm + (denture ? extra : 0) + pick.charm.luck;
+    return { note: `${pick.charm.name} +${pick.charm.luck}${denture ? ` + ${DENTURE.short}` : ''} → luck ${total}/${minluck}${total >= minluck ? '' : ' (not guaranteed)'}${src}`,
+      short: denture || !pick.enough };
   }
 
   // One raid at a time: setup (the raid's luck charm, after Auto Trap has picked the weapon) → done, and the
   // charm comes off after the raid. The stored record also caches Minluck tool readings per raid and power type.
   // Seams: storage { load, save }, gear { list() }, trap { weapon(), trinket(), signature(), powerType(), disarmCharm() },
   // minluck (makeMinluck), luck { apply(minluck, gear, source) -> note }, plus config(), backedOff(kind), log(msg)
-  // and onStart() (the raid takes over the charm).
-  function makeRaid({ storage, gear, trap, minluck, luck, config, backedOff, log, onStart }) {
+  // and onStart() (the raid takes over the charm), farm { active(), home() } (the Chrome Base farm comes back after).
+  function makeRaid({ storage, gear, trap, minluck, luck, config, backedOff, log, onStart, farm }) {
     const store = storage.load();
     if (store.active && store.active.phase === 'weapon') store.active.phase = 'charm';   // older builds picked the weapon here
     delete store.pending;
@@ -1542,14 +1590,17 @@
       log(`✔ Raid luck: ${a.note}`);
     }
 
-    // After a raid: the raid's charm off (left alone if raids didn't use charms). Auto Trap picks the weapon.
+    // After a raid: the raid's charm off (left alone if raids didn't use charms), or the Chrome Base farm back on.
+    // Auto Trap picks the weapon.
     async function restore() {
       const a = store.active;
       const touched = !a || a.charmTouched !== false;
-      if (touched) await trap.disarmCharm();
+      const farming = touched && !!farm && farm.active();
+      if (farming) await farm.home();
+      else if (touched) await trap.disarmCharm();
       store.active = null;
       save();
-      log(`✔ Raid over${touched ? ', charm removed' : ''}`);
+      log(`✔ Raid over${farming ? ', Chrome farm back' : touched ? ', charm removed' : ''}`);
     }
 
     return {
@@ -1602,11 +1653,15 @@
       disarmCharm: () => disarmCharm(),
     },
     minluck,
-    luck: { apply: (ml, g, source) => applyLuckCharm(ml, g, source) },
+    luck: {
+      apply: async (ml, g, source) => (farm.active() ? farm.apply(ml, source, { isIntercepting: true })
+        : applyLuckCharm(ml, g, source, null, await base.raidBoost())),
+    },
     config: () => cfg,
     backedOff: (kind) => backedOff(kind),
     log: (msg) => log(msg),
     onStart: () => shipCharm.raidStarted(),
+    farm: { active: () => farm.charmMode(), home: () => farm.goHome() },
   });
 
   /* ------------------------------------------------------------------ *
@@ -1618,8 +1673,10 @@
   // armed ship charm, `pending` the one being armed (an arm that times out but lands later is still ours).
   // Seams: storage { load, save }, trap { trinket, signature, disarm }, luck { apply(onArm) -> note },
   // plus config(), raidActive(), backedOff(kind) and log(msg).
-  function makeShipCharm({ storage, trap, luck, config, raidActive, backedOff, log }) {
+  // farm { active() }: the Chrome Base farm is on (luck.farm(s) runs the luck check; your Chrome Charm is never spare).
+  function makeShipCharm({ storage, trap, luck, config, raidActive, backedOff, log, farm }) {
     const own = Object.assign({ charm: null, pending: null }, storage.load());
+    const farming = () => !!farm && farm.active();
     let note = '';         // last luck result, shown in the panel
     let checkedKey = null; // shipment + trap setup the luck check last ran for
     let spareKey = null;   // stage + trap setup the spare charm check last ran for
@@ -1645,6 +1702,13 @@
     }
 
     async function luckStep(s) {
+      if (farming()) {
+        release();
+        note = await luck.farm(s);
+        checkedKey = setupKey(s);
+        log(`✔ Shipment luck: ${note}`);
+        return;
+      }
       const armed = trap.trinket();
       if (armed && !owns(armed)) {
         release();
@@ -1652,7 +1716,7 @@
         await spareStep(s);
         return;
       }
-      note = await luck.apply((name) => { own.pending = name; save(); });
+      note = await luck.apply((name) => { own.pending = name; save(); }, s);
       checkedKey = setupKey(s);
       own.charm = trap.trinket();
       own.pending = null;
@@ -1662,6 +1726,7 @@
 
     return {
       owns,
+      wanted,
       get note() { return note; },
 
       // Every tick: shipment charms set to Off hands the charm over to you, however Off was set.
@@ -1693,7 +1758,7 @@
       // removed when the luck without it reaches minluck (known minluck only). Shipment charms Off: never.
       spareAction(s) {
         const armed = trap.trinket();
-        if (!armed || owns(armed) || s.isIntercepting || raidActive() || config().luckCharmsNormal === 'off') return null;
+        if (!armed || owns(armed) || s.isIntercepting || raidActive() || config().luckCharmsNormal === 'off' || farming()) return null;
         if (spareKey === setupKey(s) || backedOff('luck')) return null;
         return { kind: 'luck', label: `Charm check (${armed})`, done: '', run: () => spareStep(s) };
       },
@@ -1714,10 +1779,10 @@
       disarm: () => disarmCharm(),
     },
     luck: {
-      async apply(onArm) {
-        const gear = await getGear(true);
+      async apply(onArm, s) {
         const ml = await minluck.current((window.user || {}).trap_power_type_name);
-        const r = await applyLuckCharm(ml.value, gear, ml.source, onArm);
+        if (farm.active()) return (await farm.apply(ml.value, ml.source, s, onArm)).note;   // Chrome Base: Skull
+        const r = await applyLuckCharm(ml.value, await getGear(true), ml.source, onArm);
         return r.note;
       },
       async spare() {
@@ -1727,11 +1792,16 @@
         if (v.remove) await disarmCharm();
         return { removed: v.remove, note: v.note };
       },
+      async farm(s) {
+        const ml = await minluck.current((window.user || {}).trap_power_type_name);
+        return (await farm.apply(ml.value, ml.source, s)).note;
+      },
     },
     config: () => cfg,
     raidActive: () => raids.isActive(),
     backedOff: (kind) => backedOff(kind),
     log: (msg) => log(msg),
+    farm: { active: () => farm.charmMode() },
   });
 
   /* ------------------------------------------------------------------ *
@@ -1855,8 +1925,9 @@
    * Auto Base: the Signature Series Denture Base while Toothlets last
    * ------------------------------------------------------------------ */
   const BASE_KEY = 'mhCeruleanSkyport.base.v1';
+  // `luck`: 50 while Toothlets last (the inventory lists the uncharged 0).
   const DENTURE = { type: 'upgraded_denture_base', name: 'Signature Series Denture Base', short: 'Denture Base',
-    charge: 'fulmina_charged_tooth_stat_item' };
+    charge: 'fulmina_charged_tooth_stat_item', luck: 50 };
 
   // The Denture Base has 3,750 power and 50 luck while any Ful'mina's Charged Toothlet is held (one decays per
   // catch). cfg.dentureBase says when: 'raid', 'ship' (raids + shipments) or 'always'. The base it replaces is
@@ -1864,10 +1935,12 @@
   // is ever taken off; `pending` marks an arm in progress (one that times out but lands later is still ours).
   // Seams: storage { load, save }, gear { charge() -> { owned, toothlets }, bases() -> [{ type, name, luck }] },
   // trap { base(), signature(), arm(type, name) }, raid { short(s) } (the raid charm can't reach minluck: true /
-  // false / null until checked), plus config(), backedOff(kind), log(msg).
-  function makeBase({ storage, gear, trap, raid, config, backedOff, log }) {
+  // false / null until checked), plus config(), backedOff(kind), log(msg), farm { active() } (the Chrome Base farm picks
+  // the base while it is on).
+  function makeBase({ storage, gear, trap, raid, config, backedOff, log, farm }) {
     // `yielded`: the stage in which you swapped the Denture off yourself; Auto Base waits for the next stage.
     const own = Object.assign({ prev: null, ours: false, pending: false, yielded: null }, storage.load());
+    const farming = () => !!farm && farm.active();
     const save = () => storage.save({ prev: own.prev, ours: own.ours, pending: own.pending, yielded: own.yielded });
     let owned = null;       // Denture owned (null = not read yet)
     let toothlets = null;   // last Toothlet count read
@@ -1882,6 +1955,8 @@
     const stage = (s) => (s.isIntercepting ? 'raid' : s.inFlight ? 'ship' : 'docked');
     const charmFirst = () => config().basePrefer === 'charm' && config().luckCharmsRaid;
     const key = (s) => `${mode()}|${stage(s)}|${min()}|${charmFirst()}|${raid.short(s)}|${trap.signature()}|${hunt}`;
+    // Your setting covers this stage and Toothlets are above the minimum (read by the last check or refresh).
+    const allows = (s) => mode() !== 'off' && covers(s) && !!owned && toothlets > min() && own.yielded !== stage(s);
 
     function release() {
       own.prev = null;
@@ -1967,6 +2042,7 @@
         const n = toothlets == null ? '? Toothlets' : toothlets <= 0 ? 'No Toothlets'
           : `${toothlets.toLocaleString()} Toothlets${toothlets <= min() ? ' (at minimum)' : ''}`;
         const armed = trap.base();
+        if (farming()) return `${n} · While the Chrome Base farms: only when a luck check needs it.`;
         if (!own.ours && armed === DENTURE.name) return `${n} · You armed the Denture yourself: left on.`;
         // Plain words for a new player: when the Denture goes on, and which base comes back after.
         const other = own.ours ? (own.prev ? own.prev.name : 'your luckiest base') : armed || 'your base';
@@ -1978,7 +2054,22 @@
         return `${n} · ${when}, then back to ${other}.`;
       },
 
+      allows,
+
+      // Charm first, on a raid: the luck the Denture adds if no charm is enough (0 when it wouldn't go on), so the
+      // raid charm is picked once for the trap it makes.
+      async raidBoost() {
+        const r = { isIntercepting: true };
+        if (!charmFirst() || !allows(r) || trap.base() === DENTURE.name) return 0;
+        const armed = (await gear.bases()).find((b) => b.name === trap.base());
+        return Math.max(0, DENTURE.luck - (armed ? armed.luck : 0));
+      },
+
       action(s) {
+        if (farming()) {   // the farm picks the base, the Denture included
+          if (own.ours || own.pending) release();
+          return null;
+        }
         if (mode() === 'off' && !own.ours && !own.pending) return null;
         if (checkedKey === key(s) || backedOff('base')) return null;
         return { kind: 'base', label: 'Base check', done: '', run: () => check(s) };
@@ -2006,6 +2097,151 @@
     },
     raid: { short: (s) => raids.short(s) },
     config: () => cfg,
+    backedOff: (kind) => backedOff(kind),
+    log: (msg) => log(msg),
+    farm: { active: () => farm.active() },
+  });
+
+  /* ------------------------------------------------------------------ *
+   * Chrome Base farm: your Chrome Charm stays on unless more luck is needed
+   * ------------------------------------------------------------------ */
+  const FARM_KEY = 'mhCeruleanSkyport.chrome.v1';
+
+  // cfg.chromeBase: 'skull' keeps the Chrome Base on (a Chrome Skull every 300 hunts; your charm settings own the
+  // charm), 'charm' also keeps a Chrome Charm on it (rolled up a tier each hunt). The script arms them itself; where a
+  // luck check runs (raids, Bocconcini shipments, a Map mode boss) farmPlan picks base and charm from stats and only
+  // the parts that differ are armed; once no check applies, the farm goes back on. You swapping the base (or, with
+  // charm, the charm) yourself: left alone for the rest of that stage (`yielded`). `left`: what the farm left armed.
+  // Seams: storage { load, save }, gear { read(s) -> { cur, bases, charms } (farmPlan's inputs) }, trap { base(),
+  // trinket(), arm(type, classification, name), disarm() }, config(), needs(s) (a luck check applies at this stage),
+  // backedOff(kind), log(msg).
+  function makeFarm({ storage, gear, trap, config, needs, backedOff, log }) {
+    const own = Object.assign({ left: null, yielded: null, stage: null }, storage.load());
+    const save = () => storage.save({ left: own.left, yielded: own.yielded, stage: own.stage });
+    let missing = false;   // no Chrome Base owned (found when the farm tries to arm it)
+    let noCharm = false;   // Skull + charm with no Chrome Charm left: the Chrome Base alone this stage
+    let lastMode = null;
+    const mode = () => config().chromeBase || 'off';
+    const withCharm = () => mode() === 'charm' && !noCharm;
+    const stageOf = (s) => (s.isIntercepting ? 'raid' : s.inFlight ? 'shipment' : 'docked');
+    const active = () => mode() !== 'off' && !missing && own.yielded !== own.stage;
+    const watched = () => (withCharm() ? `${trap.base() || ''}|${trap.trinket() || ''}` : trap.base() || '');
+    // The game may roll the armed charm itself up a tier: any Chrome tier on the Chrome Base still farms.
+    const atHome = () => trap.base() === CHROME.base && (!withCharm() || CHROME_CHARMS.test(trap.trinket() || ''));
+    const label = () => (withCharm() ? 'Chrome Base + Chrome Charm' : 'Chrome Base');
+
+    async function arm(base, charm, clear) {
+      if (base && trap.base() !== base.name) await trap.arm(base.type, 'base', base.name);
+      if (charm && trap.trinket() !== charm.name) await trap.arm(charm.type, 'trinket', charm.name);
+      else if (!charm && clear && trap.trinket()) await trap.disarm();
+      own.left = watched();
+      save();
+    }
+
+    async function goHome() {
+      const g = await gear.read({});
+      if (!g.bases.some((b) => b.name === CHROME.base)) {
+        missing = true;
+        log('Chrome Base: none owned, farm off');
+        return;
+      }
+      const charm = withCharm() ? g.charms.find((c) => c.name === CHROME.charm) || null : null;
+      if (withCharm() && !charm) {
+        noCharm = true;
+        log('Chrome Base: no Chrome Charm left, farming the Skull this stage');
+      }
+      await arm({ type: CHROME.baseType, name: CHROME.base }, charm);
+      log(`✔ ${label()} on`);
+    }
+
+    return {
+      active,
+      charmMode: () => active() && withCharm(),
+      goHome,
+
+      // Every tick: a new stage clears a step-aside; you changing what the farm left armed starts one.
+      sync(s) {
+        if (mode() !== lastMode) { lastMode = mode(); missing = false; }
+        const st = stageOf(s);
+        if (st !== own.stage) { own.stage = st; own.yielded = null; noCharm = false; save(); }
+        if (!active()) return;
+        if (own.left == null) {
+          if (atHome()) { own.left = watched(); save(); }
+          return;
+        }
+        const now = watched();
+        if (now === own.left) return;
+        const base = `${trap.base() || ''}|`;
+        if (withCharm() && own.left.startsWith(base) && (!trap.trinket() || atHome())) {
+          own.left = now;   // the charm ran out, or the game rolled it up a tier: not you
+          save();
+          return;
+        }
+        own.yielded = st;
+        own.left = null;
+        save();
+        log(`Chrome Base: you changed the trap, left alone this ${st}`);
+      },
+
+      // A luck check while farming, in place of the charm pick: { note, short }. `onArm(name)` before a charm arms.
+      async apply(ml, source, s, onArm) {
+        const g = await gear.read(s);
+        const p = farmPlan(g.cur, g.bases, g.charms, ml, withCharm() ? 'charm' : 'skull');
+        const clear = !withCharm() && p.enough && !p.charm && !!g.cur.charm && g.cur.charm.luck > 0;
+        if (p.charm && onArm && trap.trinket() !== p.charm.name) onArm(p.charm.name);
+        await arm(p.base, p.charm, clear);
+        const what = [p.base ? p.base.name : null, p.charm ? p.charm.name : 'no charm'].filter(Boolean).join(' + ');
+        const unknown = source === 'fallback' ? ' [minluck unknown]' : '';
+        return { note: `${what} → luck ${p.luck}/${ml === Infinity ? '∞' : ml}${p.enough ? '' : ' (not guaranteed)'}${unknown}`,
+          short: !p.enough };
+      },
+
+      // No luck check applies (docked, shipment off Bocconcini, raid over): the farm goes (back) on.
+      homeAction(s) {
+        if (!active() || atHome() || needs(s) || backedOff('base')) return null;
+        return { kind: 'base', label: `${label()} on`, done: '', run: () => goHome() };
+      },
+
+      // One line under the Chrome Base setting.
+      hint() {
+        if (mode() === 'off') return '';
+        if (missing) return "You don't own the Chrome Base.";
+        if (own.yielded && own.yielded === own.stage) return 'You changed the trap: left alone until the next stage.';
+        if (atHome()) return mode() === 'charm' && !noCharm ? 'Farming: Chrome Base + Chrome Charm (Skull, charm upgrades).'
+          : `Farming: Chrome Base (Skull every 300 hunts)${noCharm ? ', no Chrome Charm left' : ''}.`;
+        if (!own.left) return `${label()} goes on at the next check.`;
+        const now = [trap.base(), withCharm() ? trap.trinket() : null].filter(Boolean).join(' + ');
+        return `Away for the ${own.stage}: ${now}, then back to ${label()}.`;
+      },
+    };
+  }
+
+  const farm = makeFarm({
+    storage: jsonStore(FARM_KEY),
+    gear: {
+      // farmPlan's inputs: the armed trap and what you own, the Denture at its charged luck and only where Auto Base
+      // allows it at stage `s`.
+      async read(s) {
+        const [g, list] = await Promise.all([getGear(true), inventory(true, ['base']), base.refresh()]);
+        const charged = base.toothlets > 0;
+        const all = list.filter((i) => i.classification === 'base' && toNum(i.quantity) > 0)
+          .map((i) => ({ type: i.type, name: i.name, luck: i.type === DENTURE.type ? (charged ? DENTURE.luck : 0) : toNum(i.luck) }));
+        const u = window.user || {};
+        const cur = armedGear(g);
+        const armedBase = u.base_name ? all.find((b) => b.name === u.base_name) || { name: u.base_name, luck: 0 } : null;
+        return { cur: { luck: cur.luck, base: armedBase, charm: cur.charm }, charms: g.charms,
+          bases: all.filter((b) => b.type !== DENTURE.type || base.allows(s)) };
+      },
+    },
+    trap: {
+      base: () => (window.user || {}).base_name || null,
+      trinket: () => (window.user || {}).trinket_name || null,
+      arm: (type, classification, name) => armGear(type, classification, name),
+      disarm: () => disarmCharm(),
+    },
+    config: () => cfg,
+    needs: (s) => raids.isActive() || (s.isIntercepting ? !!cfg.luckCharmsRaid
+      : (s.inFlight || !!s.luckTarget) && shipCharm.wanted(s)),
     backedOff: (kind) => backedOff(kind),
     log: (msg) => log(msg),
   });
@@ -2428,6 +2664,7 @@
       if (!s) { flushChain(); rt.status = { kind: 'idle', lead: 'Not at Cerulean Skyport', detail: 'travel there to use the autopilot' }; return; }
       try { trackEvents(s, u); } catch (e) { console.warn(`[${SCRIPT}] events`, e); }
       shipCharm.sync();
+      farm.sync(s);
       raids.sync(s);
       const plan = mapStep(s, u);
       if (u.has_puzzle) { flushChain(); rt.status = { kind: 'err', lead: "King's Reward", detail: 'paused until it is solved' }; return; }
@@ -2440,7 +2677,7 @@
         scheduleTick(wait + 100);
         return;
       }
-      const p = decide(s, { cfg, backedOff, lastCraft: rt.lastCraft, now: Date.now(), shipCharm, raids, weapon, base, plan,
+      const p = decide(s, { cfg, backedOff, lastCraft: rt.lastCraft, now: Date.now(), shipCharm, raids, weapon, base, farm, plan,
         protect: plan ? plan.protect : null });
       rt.status = planStatus(p, cfg.dryRun);
       if (!p.action || cfg.dryRun) flushChain();   // the chain of steps is over
@@ -2524,6 +2761,8 @@
 #${PANEL_ID}.mhcs-show-bocc .mhcs-bocc,#${PANEL_ID}.mhcs-show-base .mhcs-mini.mhcs-base{display:flex !important;}
 #${PANEL_ID}.mhcs-show-base .mhcs-hint.mhcs-base{display:block !important;}
 #${PANEL_ID}.mhcs-show-base .mhcs-line.mhcs-base{display:flex !important;}
+#${PANEL_ID} .mhcs-chrome{display:none !important;}
+#${PANEL_ID}.mhcs-show-chrome .mhcs-hint.mhcs-chrome{display:block !important;}
 #${PANEL_ID} .mhcs-hint{color:#8b93a3;font-size:11px;line-height:1.35;margin:2px 0 4px;}
 #${PANEL_ID} .mhcs-hint:empty{display:none;}
 #${PANEL_ID} .mhcs-warn-hint{color:var(--pause);}
@@ -2619,6 +2858,13 @@ ${TOGGLES.map(([key, text, tip]) => `    <label data-tip="${tip}"><input type="c
         <option value="denture">Denture first</option>
       </select></div>
     <div class="mhcs-hint mhcs-base" data-f="baseHint"></div>
+    <div class="mhcs-line" data-tip="Keeps the Chrome Base on: a Chrome Skull every 300 hunts. Skull + charm also keeps a Chrome Charm on to roll it up. Swapped only when luck needs it."><span class="mhcs-lbl">Chrome</span>
+      <select data-c="chromeBase">
+        <option value="off">Off</option>
+        <option value="skull">Skull</option>
+        <option value="charm">Skull + charm</option>
+      </select></div>
+    <div class="mhcs-hint mhcs-chrome" data-f="chromeHint"></div>
     <div class="mhcs-subhead">Luck Charms</div>
     <label class="mhcs-line" data-tip="Closes the gap to minluck. Removed after the raid."><span class="mhcs-lbl">Raids</span><input type="checkbox" data-c="luckCharmsRaid"></label>
     <div class="mhcs-line" data-tip="With Bocconcini: removed when another bait goes on."><span class="mhcs-lbl">Shipments</span>
@@ -2731,6 +2977,8 @@ ${TOGGLES.map(([key, text, tip]) => `    <label data-tip="${tip}"><input type="c
       panel.classList.toggle('mhcs-show-base', (cfg.dentureBase || 'off') !== 'off');
       panel.querySelector('[data-f="baitHint"]').textContent = baitMode().hint;
       panel.querySelector('[data-f="baseHint"]').textContent = base.hint();
+      panel.classList.toggle('mhcs-show-chrome', (cfg.chromeBase || 'off') !== 'off');
+      panel.querySelector('[data-f="chromeHint"]').textContent = farm.hint();
     };
     const syncInputs = () => {
       for (const el of panel.querySelectorAll('[data-c]')) {
@@ -2882,6 +3130,7 @@ ${TOGGLES.map(([key, text, tip]) => `    <label data-tip="${tip}"><input type="c
     panel.classList.toggle('mhcs-away', !s);   // away from Cerulean Skyport: status line only
     if (!s) return;
     set('baseHint', base.hint());
+    set('chromeHint', farm.hint());
     renderMap(s);
 
     const low = {
