@@ -1593,9 +1593,10 @@
     return Boolean(window.user && window.user.has_puzzle) || !!$1(SEL.puzzleActive);
   }
 
-  // The Cerulean Skyport Autopilot exposes busy() while it launches, crafts or swaps the trap.
+  // The Cerulean Skyport Autopilot and the Winter Hunt Autopilot expose busy() while they act.
   function skyportBusy() {
-    try { return !!(window.mhSkyport && window.mhSkyport.busy && window.mhSkyport.busy()); } catch (e) { return false; }
+    const busy = (h) => { try { return !!(h && h.busy && h.busy()); } catch (e) { return false; } };
+    return busy(window.mhSkyport) || busy(window.mhWinterHunt);
   }
 
   function countdownText() {

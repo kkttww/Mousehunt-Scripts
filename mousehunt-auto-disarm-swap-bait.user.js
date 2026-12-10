@@ -129,12 +129,18 @@
         if (!u) return;
         if (u.has_puzzle) { setWarning("Waiting: King's Reward"); return; }
         // Don't change the trap while the Cerulean Skyport Autopilot is mid-action.
-        try { if (window.mhSkyport?.busy?.()) return; } catch (e) { /* ignore */ }
+        try { if (window.mhSkyport?.busy?.() || window.mhWinterHunt?.busy?.()) return; } catch (e) { /* ignore */ }
         // At Cerulean Skyport the Autopilot's Auto Bait owns the bait (it would re-arm right after a swap).
         // Without the Autopilot, away from Skyport, with Auto Bait off or the Autopilot paused: works as usual.
         const sky = window.mhSkyport?.config;
         if (u.environment_type === 'cerulean_skyport' && sky?.autoBait && !sky.dryRun) {
             setWarning('Skyport Autopilot manages bait here');
+            return;
+        }
+        // Same in the Great Winter Taiga while the Winter Hunt Autopilot's Auto Bait runs.
+        const winter = window.mhWinterHunt?.config;
+        if (/^winter_hunt_/.test(u.environment_type || '') && winter?.autoBait && !winter.dryRun) {
+            setWarning('Winter Hunt Autopilot manages bait here');
             return;
         }
 

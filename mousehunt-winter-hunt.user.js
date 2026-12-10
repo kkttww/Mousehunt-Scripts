@@ -1,0 +1,1259 @@
+// ==UserScript==
+// @name         MouseHunt Winter Hunt Autopilot (Kane)
+// @namespace    https://greasyfork.org/en/users/979741
+// @version      1.0.0
+// @description  Plays the Great Winter Hunt for you: travels between Cinnamon Hill, the Golem Workshop and the Ice Fortress, picks the bait, runs forges and cannons, uses Festive Spirit where it pays most, and builds, sends, upgrades and claims your Snow Golems. Starts paused so you can check its plan first. Pairs with MouseHunt Auto Horn & KR Solver (Kane).
+// @author       Kane
+// @license      MIT
+// @match        https://www.mousehuntgame.com/*
+// @match        https://mousehuntgame.com/*
+// @icon         https://www.mousehuntgame.com/favicon.ico
+// @grant        none
+// @run-at       document-idle
+// ==/UserScript==
+
+/*
+ * Verified against the live game (Dec 2026):
+ *   - Quests: QuestCinnamonTreeGrove (winter_hunt_grove), QuestGolemWorkshop (winter_hunt_workshop),
+ *     QuestIceFortress (winter_hunt_fortress), QuestWinterSkyRaid (winter_hunt_sky_raid). Each carries items{},
+ *     golems[3] {slot, level, state, hunts_remaining, can_claim, can_upgrade, paperdoll}, upgrades.cost_per_level,
+ *     reward_track, destinations, is_fuel_enabled / can_enable_fuel (Festive Spirit), timer_bar_end_date,
+ *     is_shutdown_enabled. Workshop: workshop.{head,torso,limb}.{is_active, progress}. Fortress: shield.{health,
+ *     is_broken}, cannons.{snow_cannon, cinnamon_cannon, charm_cannon}.state.
+ *   - POST managers/ajax/events/winter_hunt_region.php: build_golem (slot, head, arms, torso, legs, has_hat,
+ *     has_scarf, environment), claim_reward (slot), upgrade_golem (slot), instant_return (slot, 1 Jingle Bell per
+ *     hunt left), smash_part (item_type), claim_reward_track, toggle_fuel. winter_hunt_golem_workshop.php:
+ *     toggle_maker (maker_type head|torso|limb). winter_hunt_ice_fortress.php: toggle_cannon (cannon_type
+ *     snow|cinnamon|charm). Parts are crafted from Animated Snow with app.pages.ShopsPage.purchase(type, qty).
+ *   - Travel: hg.utils.User.travel(environmentType, ok, err).
+ */
+
+(function () {
+  'use strict';
+
+  /* ------------------------------------------------------------------ *
+   * Constants
+   * ------------------------------------------------------------------ */
+  const SCRIPT = 'Winter Hunt Autopilot';
+  const STORE_KEY = 'mhWinterHunt.config.v1';
+  const MEM_KEY = 'mhWinterHunt.mem.v1';
+  const PANEL_ID = 'mhwh-panel';
+  const COOLDOWN_MS = 2500;
+  const HEARTBEAT_MS = 6000;
+  const FAIL_BACKOFF_MS = 60000;
+  const PENDING_MAX_MS = 20000;
+  const SHIELD_MAX = 36;
+  const TRIP_HUNTS = 25;             // a golem's trip
+  const HUNTS_PER_HOUR = 4;          // horn every 15 minutes
+  const PLAN_GOLEMS = 3;             // forges work toward the parts for this many golems (one per slot)
+  const RECIPE = { head: 1, torso: 1, limb: 4 };
+  const FORGE_STEPS = { head: 12, torso: 12, limb: 6 };   // progress per part
+  const SNOW_COST = { head: 20, torso: 20, limb: 10 };    // crafting a part from Animated Snow
+  const SNOW_SMASH = { head: 10, torso: 10, limb: 5 };    // smashing a part into Animated Snow
+  const ENDPOINT = {
+    region: 'managers/ajax/events/winter_hunt_region.php',
+    workshop: 'managers/ajax/events/winter_hunt_golem_workshop.php',
+    fortress: 'managers/ajax/events/winter_hunt_ice_fortress.php',
+  };
+  const AREAS = {
+    grove: { env: 'winter_hunt_grove', quest: 'QuestCinnamonTreeGrove', label: 'Cinnamon Hill' },
+    workshop: { env: 'winter_hunt_workshop', quest: 'QuestGolemWorkshop', label: 'Golem Workshop' },
+    fortress: { env: 'winter_hunt_fortress', quest: 'QuestIceFortress', label: 'Ice Fortress' },
+    sky: { env: 'winter_hunt_sky_raid', quest: 'QuestWinterSkyRaid', label: 'Winter Sky Raid' },
+  };
+  const AREA_BY_ENV = Object.fromEntries(Object.entries(AREAS).map(([k, a]) => [a.env, k]));
+  const ITEM = {
+    pecan: 'pecan_pecorino_cheese',
+    glazed: 'glazed_pecan_pecorino_cheese',
+    spirit: 'festive_spirit_stat_item',
+    head: 'golem_part_head_stat_item',
+    torso: 'golem_part_torso_stat_item',
+    limb: 'golem_part_limb_stat_item',
+    snow: 'animate_snow_stat_item',
+    cinnamon: 'compressed_cinnamon_coal_stat_item',
+    hat: 'golem_magical_hat_stat_item',
+    scarf: 'golden_scarf_stat_item',
+    bell: 'jingle_bell_stat_item',
+    hail: 'hailstone_stat_item',
+    shard: 'golem_upgrade_stat_item',
+    globe: 'frost_globe_cannonball_stat_item',
+  };
+  const STANDARD = [
+    ['super_brie_cheese', 'SUPER|brie+'],
+    ['gouda_cheese', 'Gouda'],
+    ['brie_cheese', 'Brie'],
+    ['swiss_cheese', 'Swiss'],
+  ];
+  const BAIT_LABEL = Object.assign({ [ITEM.pecan]: 'Pecan Pecorino', [ITEM.glazed]: 'Glazed Pecan' }, Object.fromEntries(STANDARD));
+  const CANNONS = ['cinnamon', 'snow', 'charm'];
+  const FIRE_KEY = { cinnamon: 'fireCinnamon', snow: 'fireSnow', charm: 'fireCharm' };   // config: cannons allowed to fire
+
+  // Hunter titles, lowest first: a destination's `title` must not be above the hunter's (user.title_name).
+  const RANKS = [
+    ['novice'], ['recruit'], ['apprentice'], ['initiate'], ['journeyman'], ['master'], ['grandmaster'], ['legendary'],
+    ['hero'], ['knight'], ['lord_lady', 'lord', 'lady'], ['baron_baroness', 'baron', 'baroness'],
+    ['count_countess', 'count', 'countess'], ['duke_dutchess', 'duke', 'duchess', 'dutchess'],
+    ['grand_duke', 'grand_duchess'], ['archduke_archduchess', 'archduke', 'archduchess'], ['viceroy', 'vicereine'],
+    ['elder'], ['sage'], ['fabled'],
+  ];
+  const rankOf = (t) => { const k = String(t || '').trim().toLowerCase().replace(/\s+/g, '_'); return RANKS.findIndex((r) => r.includes(k)); };
+
+  const DEFAULTS = {
+    dryRun: true,              // fresh install starts paused
+    autoTravel: true,
+    autoGolems: true,
+    autoBait: false,
+    autoMachines: true,        // forges, cannons, Festive Spirit
+    destination: 'conclusion_cliffs',
+    standard: 'super_brie_cheese',
+    glazedMode: 'all',         // 'hill' (Cinnamon Hill with Festive Spirit) | 'first' (every Hill hunt) | 'all' (everywhere) | 'never'
+    pecanWhere: 'hill',        // 'hill' (Hill; elsewhere only what the Hill cannot use before the end) | 'all' (everywhere)
+    snowParts: false,          // Animated Snow into the parts a free slot is missing
+    glazedKeep: 0,
+    pecanMin: 20,              // out of Pecan: standard cheese until this many, then Pecan again
+    spiritCannons: true,       // Festive Spirit uses; cannons always get first claim
+    spiritForges: false,       // Workshop with 2+ forges, only Spirit the cannons cannot use
+    spiritHill: false,         // Cinnamon Hill on Pecan or Glazed, same
+    spiritKing: false,         // while the Frost King is up
+    spiritKeep: 20,
+    fireCinnamon: true,        // cannons allowed to fire (each Hailstone adds one drop of that cannon's item)
+    fireSnow: false,
+    fireCharm: false,
+    fortressGo: 10,
+    cinnamonGo: 18,
+    bellMode: 'never',         // 'never' | 'end' (bring golems home at the end) | 'spare' (above the reserve)
+    bellKeep: 75,
+    useHats: false,
+    hatKeep: 0,
+    useScarves: false,
+    scarfKeep: 0,
+    minimized: false,
+    showResources: true,
+    showSettings: false,
+  };
+
+  /* ------------------------------------------------------------------ *
+   * Config, memory, log
+   * ------------------------------------------------------------------ */
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const $1 = (sel, root) => (root || document).querySelector(sel);
+  const jsonStore = (key) => ({
+    load() {
+      try { const d = JSON.parse(localStorage.getItem(key) || 'null'); if (d && typeof d === 'object') return d; } catch (e) { /* corrupt or unavailable */ }
+      return {};
+    },
+    save(d) {
+      try { localStorage.setItem(key, JSON.stringify(d)); } catch (e) { /* storage unavailable */ }
+    },
+  });
+
+  const cfgKV = jsonStore(STORE_KEY);
+  const cfg = Object.assign({}, DEFAULTS, cfgKV.load());
+  if ('useSpirit' in cfg) { if (cfg.useSpirit && !cfg.spiritMode) cfg.spiritMode = 'cannons'; delete cfg.useSpirit; }   // test builds
+  if ('spiritMode' in cfg) {   // test builds: Off / Cannons only / Smart became one box per use
+    const m = cfg.spiritMode;
+    cfg.spiritCannons = m !== 'off';
+    cfg.spiritForges = cfg.spiritHill = m === 'smart' || m === 'all';
+    delete cfg.spiritMode;
+  }
+  if ('spiritGlazed' in cfg) { cfg.spiritHill = cfg.spiritGlazed; delete cfg.spiritGlazed; }   // test builds: Glazed became Hill (any event cheese)
+  delete cfg.showLog;
+  delete cfg.snowKeep;   // test builds: Snow goes into parts, its only automated use
+  try { localStorage.removeItem('mhWinterHunt.log.v1'); } catch (e) { /* storage unavailable */ }
+  delete cfg.pecanHigh;   // test builds: Pecan away from the Hill only when it cannot all be used there
+  delete cfg.hailKeep;   // test builds: Hailstones and Shards have one use each, no reserve
+  delete cfg.shardKeep;
+  delete cfg.cannonMode;   // test builds: how many cannons fire is worked out now
+  delete cfg.cannon;
+  const saveConfig = () => cfgKV.save(cfg);
+
+  // Last-seen state of the other areas (the quest object only carries the current one), Pecan farming flag.
+  const memKV = jsonStore(MEM_KEY);
+  // spiritEach: null = not measured yet, true = Spirit adds +1 per firing cannon, false = +1 per hunt.
+  const mem = Object.assign({ shield: null, forges: null, pecanFarm: false, fkEscapes: 0, fkSeen: false, spiritEach: null, fire: null }, memKV.load());
+  const saveMem = () => memKV.save(mem);
+
+  function toNum(v) {
+    if (v == null) return 0;
+    if (typeof v === 'number') return isFinite(v) ? v : 0;
+    if (typeof v === 'object') return toNum(v.quantity_unformatted != null ? v.quantity_unformatted : v.quantity);
+    const n = parseFloat(String(v).replace(/[^0-9.\-]/g, ''));
+    return isFinite(n) ? n : 0;
+  }
+
+  async function waitFor(fn, timeout = 5000, interval = 200) {
+    const end = Date.now() + timeout;
+    for (let polls = 1; ; polls++) {
+      let r = null;
+      try { r = fn(); } catch (e) { r = null; }
+      if (r) return r;
+      if (Date.now() >= end && polls >= 3) return null;
+      await sleep(interval);
+    }
+  }
+
+  const rt = {
+    busy: false,
+    pending: false,
+    pendingSince: 0,
+    lastAction: 0,
+    backoff: {},
+    tickTimer: null,
+    status: { kind: 'idle', lead: 'Starting…', detail: '' },
+  };
+
+  function log(msg, level) {
+    (level === 'error' ? console.warn : console.log)(`[${SCRIPT}] ${msg}`);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Game state
+   * ------------------------------------------------------------------ */
+  function getQuest() {
+    const u = window.user;
+    if (!u || !u.quests) return null;
+    const area = AREA_BY_ENV[u.environment_type];
+    if (!area) return null;
+    return u.quests[AREAS[area].quest] || Object.values(AREAS).map((a) => u.quests[a.quest]).find(Boolean) || null;
+  }
+
+  // The armed bait's item type: user carries only its name, the quest's items list names every event cheese.
+  function baitType() {
+    const u = window.user;
+    const q = getQuest();
+    if (!u || !q || u.bait_disarmed || !u.bait_name) return '';
+    const hit = Object.values(q.items || {}).find((i) => i && i.name === u.bait_name);
+    return hit ? hit.type : (q.bait_type || '');
+  }
+
+  const cannonOn = (c) => !!(c && c.state && !/offline|^off$|inactive|disabled/i.test(String(c.state)));
+
+  function readState() {
+    const u = window.user;
+    const q = getQuest();
+    if (!u || !q) return null;
+    const area = AREA_BY_ENV[u.environment_type];
+    const items = {};
+    const qi = q.items || {};
+    for (const [k, type] of Object.entries(ITEM)) items[k] = toNum(qi[type]);
+    for (const [type] of STANDARD) items[type] = toNum(qi[type]);
+    const golems = (q.golems || []).map((g, i) => ({
+      slot: g.slot != null ? g.slot : i,
+      level: toNum(g.level) || 1,
+      state: String(g.state || ''),
+      out: String(g.state || '') === 'exploring',
+      huntsLeft: toNum(g.hunts_remaining),
+      canClaim: !!g.can_claim,
+      canUpgrade: g.can_upgrade,
+      paperdoll: g.paperdoll || {},
+      where: g.environment ? g.environment.name : '',
+    }));
+    const s = {
+      area,
+      items,
+      golems,
+      costs: (q.upgrades && q.upgrades.cost_per_level) || {},
+      track: q.reward_track || {},
+      spiritOn: !!q.is_fuel_enabled,
+      canSpirit: q.can_enable_fuel !== false,
+      bait: baitType(),
+      end: Date.parse(q.timer_bar_end_date || '') || 0,
+      start: Date.parse(q.timer_bar_start_date || '') || 0,
+      shutdown: !!q.is_shutdown_enabled,
+      now: Date.now(),
+      destinations: q.destinations || {},
+      rank: rankOf(u.title_name),
+      forges: null,
+      shield: null,
+      cannons: null,
+      spiritEach: mem.spiritEach,
+      puzzle: !!u.has_puzzle,
+    };
+    if (area === 'workshop' && q.workshop) {
+      s.forges = {};
+      for (const p of ['head', 'torso', 'limb']) {
+        const f = q.workshop[p] || {};
+        s.forges[p] = { on: !!f.is_active, progress: toNum(f.progress) };
+      }
+    }
+    if (area === 'fortress' && q.shield) {
+      s.shield = q.shield.is_broken ? 0 : toNum(q.shield.health);
+      const c = q.cannons || {};
+      s.cannons = { snow: cannonOn(c.snow_cannon), cinnamon: cannonOn(c.cinnamon_cannon), charm: cannonOn(c.charm_cannon) };
+    }
+    return s;
+  }
+
+  // #region decision
+  /* ------------------------------------------------------------------ *
+   * Decisions: pure functions of (state, memory, config). No page reads, no storage writes.
+   * ------------------------------------------------------------------ */
+  const above = (have, keep) => Math.max(0, toNum(have) - Math.max(0, toNum(keep)));
+
+  // Parts still missing for one golem.
+  function missingParts(items) {
+    return { head: Math.max(0, RECIPE.head - items.head), torso: Math.max(0, RECIPE.torso - items.torso), limb: Math.max(0, RECIPE.limb - items.limb) };
+  }
+
+  function hasParts(items) {
+    const m = missingParts(items);
+    return !m.head && !m.torso && !m.limb;
+  }
+
+  // Event over soon: a new 25-hunt trip would not fit, or the shutdown phase began.
+  function endgame(s) {
+    if (s.shutdown) return true;
+    if (!s.end) return false;
+    return (s.end - s.now) / 3600000 * HUNTS_PER_HOUR < TRIP_HUNTS;
+  }
+
+  // Hailstones the Fortress may use.
+  function usableHail(s, c) {
+    return Math.max(0, toNum(s.items.hail));
+  }
+
+  const hailPerTrip = (level) => Math.min(5, Math.max(1, Math.ceil(level / 2)));   // 1 at L1-2 ... 5 at L9+
+
+  // Hunts left in the event, at one horn per 15 minutes (Infinity when the end is unknown).
+  function eventHuntsLeft(s) {
+    if (s.shutdown) return 0;
+    return s.end ? Math.max(0, (s.end - s.now) / 3600000 * HUNTS_PER_HOUR) : Infinity;
+  }
+
+  // Hailstones still to come: held, plus golems on their way home, plus the trips still to come at the event's own
+  // pace of golems so far (reward track / hunts since the start; parts, not slots, are the limit), at least 2 days
+  // in. Earlier, or with no start date: every slot busy until the end (an upper bound). Never above that bound.
+  function hailOutlook(s, c) {
+    const left = eventHuntsLeft(s);
+    let returning = 0;
+    let slotTrips = 0;
+    let perSum = 0;
+    for (const g of s.golems) {
+      const per = hailPerTrip(g.level);
+      perSum += per;
+      if (g.canClaim || (g.out && g.huntsLeft <= left)) returning += per;
+      const room = left === Infinity ? 0 : left - (g.out ? g.huntsLeft : 0);
+      slotTrips += Math.max(0, Math.floor(room / TRIP_HUNTS));
+    }
+    const perAvg = s.golems.length ? perSum / s.golems.length : 1;
+    let trips = slotTrips;
+    const since = s.start ? s.now - s.start : 0;
+    if (since >= 2 * 86400000 && left !== Infinity) {
+      const pace = toNum(s.track && s.track.progress) / (since / 3600000 * HUNTS_PER_HOUR);
+      trips = Math.min(slotTrips, Math.max(0, pace * left - s.golems.filter((g) => g.out).length));
+    }
+    return usableHail(s, c) + returning + perAvg * trips;
+  }
+
+  // Festive Spirit, used where it is worth most. At the Fortress one Spirit is +1 shield damage, a Hailstone saved,
+  // and a Hailstone costs a whole golem trip. At the Workshop it saves 2-3 Cinnamon, on the Hill it doubles only the Cinnamon of a Pecan or Glazed catch (~1 to 1.5).
+  // So the cannons get it first; Smart gives the Workshop and Glazed only what the event's Hailstones cannot use.
+  //   held: above Keep. hail: Hailstones still to come. plenty: enough for 1 Spirit per Hailstone (1-cannon
+  //   firing, 2 damage each); short: more cannons fire so every Spirit is still lit on some hunt (cannonCount).
+  function spiritBudget(s, c) {
+    const any = c.spiritCannons || c.spiritForges || c.spiritHill || c.spiritKing;
+    const held = any ? above(s.items.spirit, c.spiritKeep) : 0;
+    const hail = hailOutlook(s, c);
+    const guns = Math.max(1, CANNONS.filter((k) => c[FIRE_KEY[k]]).length);
+    const forCannons = !c.spiritCannons ? 0 : (s.spiritEach ? Math.ceil(hail / guns) : hail);
+    return { held, hail, forCannons, plenty: held >= hail, spare: Math.max(0, held - forCannons) };
+  }
+
+  function spiritFree(s, c, area) {
+    const b = spiritBudget(s, c);
+    if (area === 'fortress') return c.spiritCannons ? b.held : 0;
+    if (area === 'workshop') return c.spiritForges ? b.spare : 0;
+    return c.spiritHill ? b.spare : 0;
+  }
+
+  // Parts short of PLAN_GOLEMS golems (one per slot), the slowest to forge first.
+  function partsShort(s) {
+    const short = [];
+    for (const p of ['head', 'torso', 'limb']) {
+      const need = RECIPE[p] * PLAN_GOLEMS - s.items[p];
+      if (need > 0) short.push({ part: p, hunts: need * FORGE_STEPS[p] });
+    }
+    return short.sort((a, b) => b.hunts - a.hunts).map((x) => x.part);
+  }
+
+  // Forges that should run: the parts short, no more than Cinnamon allows.
+  function forgePlan(s) {
+    return partsShort(s).slice(0, Math.max(0, Math.floor(s.items.cinnamon)));
+  }
+
+  // Ticked cannons, the one whose drop helps most first: Animated Snow while a free slot waits on parts it can
+  // craft, Cinnamon while forges have parts to make (and Cinnamon is not piled up), then the rest.
+  function cannonOrder(s, c) {
+    const short = partsShort(s).length > 0;
+    const waiting = s.golems.some((g) => !g.out && !g.canClaim) && !hasParts(s.items);
+    const cinLow = s.items.cinnamon < 2 * Math.max(1, toNum(c.cinnamonGo));
+    const score = { snow: waiting ? 3 : (short ? 1 : 0), cinnamon: short && cinLow ? 2 : 0, charm: 0 };
+    return CANNONS.filter((k) => c[FIRE_KEY[k]]).sort((a, b) => score[b] - score[a] || CANNONS.indexOf(a) - CANNONS.indexOf(b));
+  }
+
+  // Shield damage per Hailstone with n cannons firing. Without Spirit always 1: fewer cannons only go slower.
+  // With Spirit: 2 if its +1 counts per cannon (measured, s.spiritEach), else (n + 1) / n.
+  function damagePerHail(n, spirit, each) {
+    if (!spirit || n <= 0) return 1;
+    return each ? 2 : (n + 1) / n;
+  }
+
+  // How many cannons fire is worked out, the ticks only choose the drops (each Hailstone adds one of its cannon's
+  // item). Spirit is +1 damage per hunt (measured live, s.spiritEach), so total damage = Hailstones + Spirit-lit
+  // hunts, and n cannons give hail / n hunts. Without Spirit the count changes nothing but speed: every ticked
+  // cannon. With Spirit: the most cannons that still give one hunt per Spirit, n = ceil(hail to come / Spirit),
+  // recomputed each hunt (enough Spirit = 1 cannon, 2 damage per Hailstone; short = more cannons, every Spirit
+  // still lit on a hunt). Spirit measured as +1 per cannon: every ticked cannon.
+  function cannonCount(s, c) {
+    const ticked = cannonOrder(s, c).length;
+    const b = spiritBudget(s, c);
+    const sp = c.spiritCannons ? b.held : 0;
+    if (!ticked || sp <= 0) return { n: ticked, kind: 'none', sp, hail: b.hail };
+    if (s.spiritEach) return { n: ticked, kind: 'each', sp, hail: b.hail };
+    const n = Math.min(ticked, Math.max(1, Math.ceil(b.hail / sp)));
+    return { n, kind: n === 1 ? 'one' : (n < ticked ? 'stretch' : 'short'), sp, hail: b.hail };
+  }
+
+  function cannonPlan(s, c) {
+    const hail = usableHail(s, c);
+    const health = s.shield != null ? s.shield : SHIELD_MAX;
+    if (health <= 0 || hail <= 0) return [];
+    const order = cannonOrder(s, c);
+    const n = cannonCount(s, c).n;
+    return order.slice(0, Math.min(n, hail));
+  }
+
+  // Hailstones needed to bring the shield down from `health` with the current plan.
+  function hailToBreak(health, s, c) {
+    const n = Math.max(1, cannonPlan(s, c).length);
+    return Math.ceil(health / damagePerHail(n, spiritFree(s, c, 'fortress') > 0, s.spiritEach));
+  }
+
+  // Which area to hunt in. Hysteresis: a run, once started, lasts while its fuel lasts.
+  function pickArea(s, m, c) {
+    const health = s.area === 'fortress' && s.shield != null ? s.shield : (m.shield != null ? m.shield : SHIELD_MAX);
+    if (health <= 0) return { area: 'fortress', why: 'Frost King is up' };
+    const hail = cannonOrder(s, c).length ? usableHail(s, c) : 0;   // no cannon ticked: no Fortress runs
+    if (s.area === 'fortress' && hail > 0) return { area: 'fortress', why: `breaking the shield (${health} HP)` };
+    const need = hailToBreak(health, s, c);
+    if (hail > 0 && (hail >= Math.min(need, Math.max(1, toNum(c.fortressGo))) || eventHuntsLeft(s) <= TRIP_HUNTS)) {
+      return { area: 'fortress', why: `${hail} Hailstones for the shield (${health} HP)` };
+    }
+    const forges = forgePlan(s);
+    if (forges.length && (s.items.cinnamon >= Math.max(1, toNum(c.cinnamonGo)) || (s.area === 'workshop' && s.items.cinnamon >= 1))) {
+      return { area: 'workshop', why: `forging ${forges.join(', ')}` };
+    }
+    // Out of Pecan: standard cheese drops ~1.3 Cinnamon per catch at the Workshop, ~0.35 on the Hill (MHCT), and
+    // the forges burn it as it comes.
+    if (m.pecanFarm && partsShort(s).length) return { area: 'workshop', why: 'out of Pecan, farming it while the forges run' };
+    return { area: 'grove', why: 'collecting Cinnamon' };
+  }
+
+  function standardBait(s, c) {
+    if (s.items[c.standard] > 0) return c.standard;
+    const held = STANDARD.find(([type]) => s.items[type] > 0);
+    return held ? held[0] : null;
+  }
+
+  // Bait for `area`. Cinnamon Hill: Glazed by its rule, else Pecan; out of Pecan, standard cheese until
+  // pecanMin is back. Workshop / Fortress: standard cheese (their machines run on any bait, so the hunt also
+  // farms Pecan; MHCT: Pecan there gives ~0.10 golems per catch vs ~0.14 on the Hill), Pecan only when more is held
+  // than the event's hunts left could use on the Hill; Glazed / Pecan everywhere when the player says so.
+  // Out of standard cheese: any Pecan, then Glazed even below Keep. Hunting on beats an empty trap.
+  const lastBait = (s) => (s.items.pecan > 0 ? ITEM.pecan : (s.items.glazed > 0 ? ITEM.glazed : null));
+
+  function baitPlan(s, m, c, area) {
+    const std = standardBait(s, c);
+    const pecanOk = s.items.pecan > 0 && !m.pecanFarm;
+    const glazed = above(s.items.glazed, c.glazedKeep) > 0;
+    if (area === 'grove') {
+      if (glazed && (c.glazedMode === 'first' || c.glazedMode === 'all')) return ITEM.glazed;
+      if (glazed && c.glazedMode === 'hill' && s.canSpirit && spiritFree(s, c, 'grove') > 0) return ITEM.glazed;
+      if (pecanOk) return ITEM.pecan;
+      return std || lastBait(s);
+    }
+    if (area === 'fortress' && (s.shield != null ? s.shield : m.shield) === 0) return std || lastBait(s);
+    if (glazed && c.glazedMode === 'all') return ITEM.glazed;
+    if (pecanOk && (c.pecanWhere === 'all' || s.items.pecan > eventHuntsLeft(s))) return ITEM.pecan;
+    return std || lastBait(s);
+  }
+
+  // Festive Spirit: Fortress while firing > Workshop with 2+ forges / Cinnamon Hill on Pecan or Glazed. Never otherwise.
+  function spiritWanted(s, c, area, bait) {
+    if (!s.canSpirit) return false;
+    if (area === 'fortress' && s.shield != null && s.shield <= 0) return !!c.spiritKing && above(s.items.spirit, c.spiritKeep) > 0;
+    if (area === 'fortress') return cannonPlan(s, c).length > 0 && spiritFree(s, c, 'fortress') > 0;
+    if (area === 'workshop') return forgePlan(s).length >= 2 && spiritFree(s, c, 'workshop') > 0;
+    if (area === 'grove') return (bait === ITEM.glazed || bait === ITEM.pecan) && spiritFree(s, c, 'grove') > 0;
+    return false;
+  }
+
+  function levelCost(s, level) {
+    const c = toNum(s.costs[level + 1]);
+    return c > 0 ? c : 3 * (level + 1) * (level + 1);
+  }
+
+  // Shards: every slot to L2 first (it returns +1 Shard per trip), then finish one slot to its next Hailstone
+  // step (odd level, up to L9) before starting another, then the cheapest.
+  function upgradePick(s, c) {
+    const shards = Math.max(0, toNum(s.items.shard));
+    const slots = s.golems;
+    if (!slots.length || shards <= 0) return null;
+    const byCost = (list) => list.slice().sort((a, b) => levelCost(s, a.level) - levelCost(s, b.level) || a.slot - b.slot)[0];
+    const l1 = slots.filter((g) => g.level === 1);
+    const mid = slots.filter((g) => g.level % 2 === 0 && g.level < 9);
+    const pick = l1.length ? byCost(l1) : (mid.length ? byCost(mid) : byCost(slots));
+    return pick && levelCost(s, pick.level) <= shards ? pick : null;
+  }
+
+  // Golem work, most urgent first. Returns { kind, ... } or null.
+  function golemAction(s, c) {
+    const late = endgame(s);
+    if (s.track.can_claim) return { kind: 'track' };
+    const up = upgradePick(s, c);
+    if (up) return { kind: 'upgrade', golem: up, cost: levelCost(s, up.level) };
+    const ready = s.golems.find((g) => g.canClaim);
+    if (ready) return { kind: 'claim', golem: ready };
+
+    const out = s.golems.filter((g) => g.out);
+    const idle = s.golems.filter((g) => !g.out && !g.canClaim);
+    // Jingle Bells (setting, off by default): End = every golem comes home when the event ends. Parts waiting
+    // ('spare') = also before that, but only when a full set of parts waits and every slot is busy (a bell is one
+    // hunt of a golem's trip, worth something only when a slot is the hold-up), the golem closest to home first,
+    // with bells above Keep plus 25 per golem out (enough to bring them all home at the end).
+    const bells = late ? c.bellMode === 'spare' || c.bellMode === 'end' : c.bellMode === 'spare' && !idle.length && hasParts(s.items);
+    if (out.length && bells) {
+      const first = out.slice().sort((a, b) => a.huntsLeft - b.huntsLeft)[0];
+      const spare = late ? s.items.bell : s.items.bell - Math.max(0, toNum(c.bellKeep)) - TRIP_HUNTS * out.length;
+      if (first.huntsLeft > 0 && spare >= first.huntsLeft) return { kind: 'ring', golem: first };
+    }
+
+    const canRing = c.bellMode && c.bellMode !== 'never';
+    if (idle.length && hasParts(s.items) && destAllowed(s, c.destination) && (!late || (canRing && s.items.bell >= TRIP_HUNTS))) {
+      const slot = idle[0];
+      // Hats and scarves only when switched on, above their reserve.
+      const hat = !!c.useHats && above(s.items.hat, c.hatKeep) > 0;
+      const topLevel = Math.max(...s.golems.map((g) => g.level));
+      const scarf = !!c.useScarves && above(s.items.scarf, c.scarfKeep) > 0 && (late || slot.level === topLevel);
+      return { kind: 'build', golem: slot, hat, scarf, destination: c.destination };
+    }
+
+    // Animated Snow into the part that blocks a golem (spare heads/torsos smashed for limbs).
+    if (idle.length && !hasParts(s.items) && c.snowParts !== false) {
+      const miss = missingParts(s.items);
+      const snow = s.items.snow;
+      const cost = miss.head * SNOW_COST.head + miss.torso * SNOW_COST.torso + miss.limb * SNOW_COST.limb;
+      const spareHead = Math.max(0, s.items.head - RECIPE.head - 1);
+      const spareTorso = Math.max(0, s.items.torso - RECIPE.torso - 1);
+      const smashable = (spareHead + spareTorso) * SNOW_SMASH.head;
+      if (snow >= cost) {
+        const part = ['limb', 'head', 'torso'].find((p) => miss[p] > 0);
+        return { kind: 'craft', part };
+      }
+      if (snow + smashable >= cost && !miss.head && !miss.torso) {
+        return { kind: 'smash', part: spareHead >= spareTorso ? 'head' : 'torso' };
+      }
+    }
+    return null;
+  }
+
+  // Machines at the current area: one toggle at a time.
+  function machineAction(s, c, target) {
+    if (s.area === 'workshop' && s.forges) {
+      const want = target === 'workshop' ? forgePlan(s) : [];
+      for (const p of ['limb', 'head', 'torso']) {
+        if (s.forges[p].on !== want.includes(p)) return { kind: 'forge', part: p, on: !s.forges[p].on };
+      }
+    }
+    if (s.area === 'fortress' && s.cannons && s.shield !== 0) {
+      const want = target === 'fortress' ? cannonPlan(s, c) : [];
+      for (const k of CANNONS) {
+        if (s.cannons[k] !== want.includes(k)) return { kind: 'cannon', cannon: k, on: !s.cannons[k] };
+      }
+    }
+    return null;
+  }
+
+  // The plan in plain words, for the panel: where Spirit goes, when the next Workshop and Fortress runs start.
+  function outlook(s, m, c) {
+    const lines = [];
+    const b = spiritBudget(s, c);
+    const others = [c.spiritForges && 'forges', c.spiritHill && 'Hill', c.spiritKing && 'Frost King'].filter(Boolean).join(' / ');
+    if (!c.spiritCannons && !others) lines.push('Spirit: off, never used');
+    else if (!b.held) lines.push(`Spirit: none above Keep (${s.items.spirit} held)`);
+    else if (!c.spiritCannons) lines.push(`Spirit: ${b.held} held, for ${others}`);
+    else if (!others) lines.push(`Spirit: ${b.held} held, for cannons`);
+    else lines.push(`Spirit: ${b.held} held · ${b.spare ? `${b.forCannons} for cannons, ${b.spare} for ${others}` : 'all for cannons'}`);
+
+    const health = s.area === 'fortress' && s.shield != null ? s.shield : (m.shield != null ? m.shield : SHIELD_MAX);
+    const hail = usableHail(s, c);
+    if (!cannonOrder(s, c).length) lines.push('Fortress: no cannon ticked');
+    else if (health <= 0) lines.push(`Fortress: Frost King is up${c.spiritKing ? ' · Spirit on for him' : ''}`);
+    else {
+      const go = Math.min(hailToBreak(health, s, c), Math.max(1, toNum(c.fortressGo)));
+      lines.push(`Fortress: ${hail}/${go} Hailstones · shield ${health}/${SHIELD_MAX}`);
+    }
+    const short = partsShort(s);
+    if (!destAllowed(s, c.destination)) {
+      const e = destEnv(s, c.destination);
+      lines.push(`Golems: ${e ? e.name : c.destination} needs ${e ? e.title_name : 'a higher title'}, pick another destination`);
+    }
+    if (!short.length) lines.push('Workshop: parts for 3 golems held');
+    else lines.push(`Workshop: ${s.items.cinnamon}/${Math.max(1, toNum(c.cinnamonGo))} Cinnamon · short ${short.join(', ')}`);
+    return lines;
+  }
+
+  const decision = (lead, detail, action, warn) => ({ lead, detail: detail || '', action: action || null, warn: !!warn });
+
+  // One decision per tick. ctx: { cfg, mem, backedOff(kind) }.
+  function decide(s, ctx) {
+    const c = ctx.cfg;
+    const m = ctx.mem;
+    if (s.area === 'sky') return decision('Winter Sky Raid', 'not handled yet, golems only');
+    if (c.autoGolems && !ctx.backedOff('golem')) {
+      const g = golemAction(s, c);
+      if (g) return decision(golemText(g, s), '', g);
+    }
+    const target = pickArea(s, m, c);
+    if (c.autoMachines && !ctx.backedOff('machine')) {
+      // Leaving: machines off first. Staying (or Auto Travel off): the plan for this area.
+      const mach = machineAction(s, c, c.autoTravel ? target.area : s.area);
+      if (mach) return decision(machineText(mach), '', mach);
+    }
+    if (c.autoTravel && target.area !== s.area && !ctx.backedOff('travel')) {
+      return decision(`Travel to ${AREAS[target.area].label}`, target.why, { kind: 'travel', area: target.area });
+    }
+    const here = s.area;
+    const bait = baitPlan(s, m, c, here);
+    if (c.autoMachines && !ctx.backedOff('spirit')) {
+      const want = spiritWanted(s, c, here, bait);
+      if (want !== s.spiritOn) return decision(`Festive Spirit ${want ? 'on' : 'off'}`, '', { kind: 'spirit', on: want });
+    }
+    if (c.autoBait && bait && s.bait !== bait && s.items[baitKey(bait)] !== 0 && !ctx.backedOff('bait')) {
+      return decision(`Bait: ${BAIT_LABEL[bait] || bait}`, '', { kind: 'bait', bait });
+    }
+    if (!bait && c.autoBait) return decision(`${AREAS[here].label}`, 'no bait left to arm', null, true);
+    return decision(AREAS[here].label, target.area === here ? target.why : `${target.why} (Auto Travel off)`);
+  }
+
+  const baitKey = (type) => (type === ITEM.pecan ? 'pecan' : type === ITEM.glazed ? 'glazed' : type);
+
+  function golemText(g, s) {
+    const n = g.golem ? `golem ${g.golem.slot + 1}` : '';
+    switch (g.kind) {
+      case 'track': return 'Claim reward track';
+      case 'upgrade': return `Upgrade ${n} to L${g.golem.level + 1} (${g.cost} Shards)`;
+      case 'claim': return `Claim ${n}`;
+      case 'ring': return `Ring ${n} home (${g.golem.huntsLeft} Jingle Bells)`;
+      case 'build': return `Send ${n} to ${destName(s, g.destination)}${g.hat ? ' + hat' : ''}${g.scarf ? ' + scarf' : ''}`;
+      case 'craft': return `Craft a ${g.part} from Animated Snow`;
+      case 'smash': return `Smash a spare ${g.part} into Animated Snow`;
+      default: return g.kind;
+    }
+  }
+
+  function machineText(a) {
+    if (a.kind === 'forge') return `${a.part[0].toUpperCase()}${a.part.slice(1)} forge ${a.on ? 'on' : 'off'}`;
+    return `${a.cannon[0].toUpperCase()}${a.cannon.slice(1)} cannon ${a.on ? 'on' : 'off'}`;
+  }
+
+  // The destination's environment entry, or null.
+  function destEnv(s, type) {
+    for (const r of Object.values(s.destinations || {})) {
+      const e = (r.environments || []).find((x) => x.type === type);
+      if (e) return e;
+    }
+    return null;
+  }
+
+  // False only when the destination is known to need a higher title than the hunter's.
+  function destAllowed(s, type) {
+    const e = destEnv(s, type);
+    const need = e ? rankOf(e.title) : -1;
+    return !(need >= 0 && s.rank >= 0 && need > s.rank);
+  }
+
+  function destName(s, type) {
+    for (const r of Object.values(s.destinations || {})) {
+      const e = (r.environments || []).find((x) => x.type === type);
+      if (e) return e.name;
+    }
+    return type;
+  }
+  // #endregion decision
+
+  /* ------------------------------------------------------------------ *
+   * Actions
+   * ------------------------------------------------------------------ */
+  function post(path, params) {
+    const $ = window.jQuery;
+    if (!$) return Promise.reject(new Error('jQuery not found'));
+    const data = Object.assign({}, params, { uh: window.user.unique_hash, last_read_journal_entry_id: window.lastReadJournalEntryId });
+    return new Promise((resolve, reject) => {
+      $.ajax({
+        url: `${window.callbackurl || '/'}${path}`, type: 'post', dataType: 'json', data,
+        success: (r) => {
+          try { if (window.eventRegistry) window.eventRegistry.doEvent('ajax_response', r); } catch (e) { /* listeners */ }
+          if (r && r.success) resolve(r);
+          else reject(new Error((r && (r.error_message || r.message)) || 'the game said no'));
+        },
+        error: () => reject(new Error('request failed')),
+      });
+    });
+  }
+
+  const questNow = () => getQuest() || {};
+
+  async function travel(area) {
+    const env = AREAS[area].env;
+    const U = window.hg && window.hg.utils && window.hg.utils.User;
+    if (!U || !U.travel) throw new Error('travel not available');
+    await new Promise((resolve) => U.travel(env, resolve, resolve));
+    if (!(await waitFor(() => window.user.environment_type === env, 10000))) throw new Error('travel not confirmed');
+  }
+
+  async function armBait(type) {
+    const TC = window.hg && window.hg.utils && window.hg.utils.TrapControl;
+    if (!TC) throw new Error('TrapControl not found');
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('TrapControl timed out')), 15000);
+      TC.armItem(type, 'bait').go(() => { clearTimeout(t); resolve(); }, () => { clearTimeout(t); reject(new Error('arm failed')); });
+    });
+    if (!(await waitFor(() => baitType() === type, 6000))) throw new Error('bait did not change');
+  }
+
+  function purchase(type, qty) {
+    const SP = window.app && window.app.pages && window.app.pages.ShopsPage;
+    if (!SP || !SP.purchase) return Promise.reject(new Error('shop not available'));
+    return new Promise((resolve) => SP.purchase(type, qty, resolve, resolve));
+  }
+
+  async function run(a, s) {
+    const g = a.golem;
+    switch (a.kind) {
+      case 'track': await post(ENDPOINT.region, { action: 'claim_reward_track' }); break;
+      case 'upgrade': await post(ENDPOINT.region, { action: 'upgrade_golem', slot: g.slot }); break;
+      case 'claim': await post(ENDPOINT.region, { action: 'claim_reward', slot: g.slot }); break;
+      case 'ring': await post(ENDPOINT.region, { action: 'instant_return', slot: g.slot }); break;
+      case 'build': {
+        const p = g.paperdoll || {};
+        await post(ENDPOINT.region, {
+          action: 'build_golem', slot: g.slot, environment: a.destination,
+          head: p.head != null ? p.head : 1, arms: p.arms != null ? p.arms : 0,
+          torso: p.torso != null ? p.torso : 1, legs: p.legs != null ? p.legs : 1,
+          has_hat: a.hat ? 1 : 0, has_scarf: a.scarf ? 1 : 0,
+        });
+        break;
+      }
+      case 'craft': {
+        const before = s.items[a.part];
+        await purchase(ITEM[a.part], 1);
+        if (!(await waitFor(() => toNum((questNow().items || {})[ITEM[a.part]]) > before, 8000))) throw new Error('craft not confirmed');
+        break;
+      }
+      case 'smash': await post(ENDPOINT.region, { action: 'smash_part', item_type: ITEM[a.part] }); break;
+      case 'forge': {
+        await post(ENDPOINT.workshop, { action: 'toggle_maker', maker_type: a.part });
+        if (!(await waitFor(() => { const w = questNow().workshop; return w && !!(w[a.part] || {}).is_active === a.on; }, 6000))) throw new Error('forge did not switch');
+        break;
+      }
+      case 'cannon': {
+        await post(ENDPOINT.fortress, { action: 'toggle_cannon', cannon_type: a.cannon });
+        if (!(await waitFor(() => { const cs = questNow().cannons; return cs && cannonOn(cs[`${a.cannon}_cannon`]) === a.on; }, 6000))) throw new Error('cannon did not switch');
+        break;
+      }
+      case 'spirit': {
+        await post(ENDPOINT.region, { action: 'toggle_fuel' });
+        if (!(await waitFor(() => !!questNow().is_fuel_enabled === a.on, 6000))) throw new Error('Festive Spirit did not switch');
+        break;
+      }
+      case 'travel': await travel(a.area); break;
+      case 'bait': await armBait(a.bait); break;
+      default: throw new Error(`unknown action ${a.kind}`);
+    }
+  }
+
+  const KIND_GROUP = { track: 'golem', upgrade: 'golem', claim: 'golem', ring: 'golem', build: 'golem', craft: 'golem', smash: 'golem', forge: 'machine', cannon: 'machine', spirit: 'spirit', travel: 'travel', bait: 'bait' };
+  const backedOff = (kind) => (rt.backoff[kind] || 0) > Date.now();
+
+  /* ------------------------------------------------------------------ *
+   * Record keeping (per tick and per hunt)
+   * ------------------------------------------------------------------ */
+  function sync(s) {
+    if (s.area === 'fortress' && s.shield != null) {
+      if (mem.shield === 0 && s.shield > 0) log('✔ Frost King caught, shield back up');
+      learnSpirit(s);
+      mem.shield = s.shield;
+    } else mem.fire = null;
+    if (s.area === 'workshop' && s.forges) mem.forges = s.forges;
+    // Out of Pecan: farm with standard cheese until pecanMin is back.
+    if (!mem.pecanFarm && s.items.pecan <= 0) { mem.pecanFarm = true; log('Out of Pecan: farming it with standard cheese'); }
+    if (mem.pecanFarm && s.items.pecan >= Math.max(1, toNum(cfg.pecanMin))) { mem.pecanFarm = false; log(`✔ ${s.items.pecan} Pecan again`); }
+    saveMem();
+  }
+
+  // Festive Spirit's shield bonus: one hunt with Spirit on and n >= 2 cannons takes 2n (per cannon) or n + 1
+  // (per hunt) off the shield. Measured once; Auto mode then fires every ticked cannon if it is per cannon.
+  function learnSpirit(s) {
+    const f = mem.fire;
+    if (mem.spiritEach == null && f && f.spirit && f.n >= 2 && s.shield > 0 && s.shield < f.shield) {
+      const d = f.shield - s.shield;
+      if (d === 2 * f.n || d === f.n + 1) {
+        mem.spiritEach = d === 2 * f.n;
+        log(`Festive Spirit adds +1 damage ${mem.spiritEach ? 'per cannon' : 'per hunt'} (${f.n} cannons took ${d})`);
+      }
+    }
+    const n = s.cannons ? CANNONS.filter((k) => s.cannons[k]).length : 0;
+    mem.fire = { shield: s.shield, n, spirit: s.spiritOn };
+  }
+
+  // After a hunt at the Fortress with the Frost King up: still up = he got away.
+  function noteHunt() {
+    const s = readState();
+    if (!s || s.area !== 'fortress') return;
+    setTimeout(() => {
+      const after = readState();
+      if (!after || after.area !== 'fortress') return;
+      if (s.shield === 0 && after.shield === 0) {
+        mem.fkEscapes++;
+        saveMem();
+        log(`⚠ Frost King got away (${mem.fkEscapes} so far): a stronger trap helps`);
+      }
+    }, 1500);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Scheduler
+   * ------------------------------------------------------------------ */
+  function scheduleTick(ms) {
+    clearTimeout(rt.tickTimer);
+    rt.tickTimer = setTimeout(tick, Math.max(0, ms));
+  }
+
+  async function tick() {
+    rt.tickTimer = null;
+    if (rt.busy) return;
+    const wasPending = rt.pending;
+    rt.pending = false;
+    try {
+      const s = readState();
+      if (!s) { rt.status = { kind: 'idle', lead: 'Not in the Great Winter Taiga', detail: 'travel there to use the autopilot' }; return; }
+      sync(s);
+      if (s.puzzle) { rt.status = { kind: 'err', lead: "King's Reward", detail: 'paused until it is solved' }; return; }
+      const wait = COOLDOWN_MS - (Date.now() - rt.lastAction);
+      if (wait > 0) { rt.pending = wasPending && !cfg.dryRun; scheduleTick(wait + 100); return; }
+      const d = decide(s, { cfg, mem, backedOff: (k) => backedOff(k) });
+      rt.status = { kind: d.warn ? 'err' : (cfg.dryRun ? 'pause' : (d.action ? 'work' : 'ok')), lead: d.action && cfg.dryRun ? `Would: ${d.lead}` : d.lead, detail: d.detail };
+      if (d.action && !cfg.dryRun) await runAction(d, s);
+    } catch (e) {
+      log(`tick error: ${(e && e.message) || e}`, 'error');
+      rt.status = { kind: 'err', lead: 'Error', detail: `${(e && e.message) || e}, retrying` };
+    } finally {
+      updateUI();
+    }
+  }
+
+  async function runAction(d, s) {
+    const group = KIND_GROUP[d.action.kind] || d.action.kind;
+    rt.busy = true;
+    if (!rt.pending) rt.pendingSince = Date.now();
+    rt.pending = true;
+    rt.lastAction = Date.now();
+    updateUI();
+    try {
+      await run(d.action, s);
+      rt.backoff[group] = 0;
+      log(`✔ ${d.lead}`);
+    } catch (e) {
+      rt.backoff[group] = Date.now() + FAIL_BACKOFF_MS;
+      log(`✖ ${d.lead}: ${(e && e.message) || e}`, 'error');
+    } finally {
+      rt.busy = false;
+      rt.lastAction = Date.now();
+      updateUI();
+      scheduleTick(COOLDOWN_MS + 200);
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Panel
+   * ------------------------------------------------------------------ */
+  const CSS = `
+#${PANEL_ID}{position:fixed;top:10px;right:10px;z-index:99998;width:280px;background:#1b1f27;color:#e6e9ef;
+  border:1px solid #3a4150;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.45);
+  font:12px/1.4 -apple-system,Segoe UI,Roboto,Arial,sans-serif;--ok:#56d364;--idle:#8b93a3;--pause:#e3b341;--work:#58a6ff;--err:#ff7b72;}
+#${PANEL_ID} *{box-sizing:border-box;}
+#${PANEL_ID} .mhwh-head{display:flex;align-items:center;gap:6px;padding:6px 10px;background:#252b36;border-radius:8px 8px 0 0;user-select:none;}
+#${PANEL_ID}.mhwh-collapsed .mhwh-head{border-radius:8px;}
+#${PANEL_ID}.mhwh-collapsed .mhwh-body{display:none;}
+#${PANEL_ID} .mhwh-title{font-weight:600;color:#9ecbff;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+#${PANEL_ID} .mhwh-min{background:none;border:1px solid #4a5263;color:#e6e9ef;border-radius:4px;width:22px;height:20px;line-height:16px;cursor:pointer;padding:0;}
+#${PANEL_ID} .mhwh-pause{flex:none;padding:1px 8px;height:20px;border-radius:999px;cursor:pointer;font:600 11px/16px inherit;white-space:nowrap;border:1px solid var(--pause);background:color-mix(in srgb,var(--pause) 18%,transparent);color:var(--pause);}
+#${PANEL_ID} .mhwh-pause.mhwh-running{border-color:color-mix(in srgb,var(--ok) 55%,transparent);background:color-mix(in srgb,var(--ok) 10%,transparent);color:var(--ok);}
+#${PANEL_ID} .mhwh-body{padding:8px 10px 10px;max-height:calc(100vh - 60px);overflow:auto;}
+#${PANEL_ID} .mhwh-status{display:flex;gap:7px;align-items:baseline;color:#aab2c0;}
+#${PANEL_ID} .mhwh-status b{color:#e6e9ef;font-weight:600;}
+#${PANEL_ID} .mhwh-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--c,var(--idle));transform:translateY(-1px);box-shadow:0 0 0 3px color-mix(in srgb,var(--c,var(--idle)) 18%,transparent);}
+#${PANEL_ID}.mhwh-away .mhwh-body > :not(.mhwh-status){display:none;}
+#${PANEL_ID} .mhwh-sec{border-top:1px solid #303747;padding-top:6px;margin-top:6px;}
+#${PANEL_ID} .mhwh-checks{display:flex;justify-content:space-between;margin:2px 0 4px;}
+#${PANEL_ID} .mhwh-checks label.mhwh-chk{color:#c9d1d9 !important;}
+#${PANEL_ID} .mhwh-sub{display:flex;align-items:center;justify-content:space-between;}
+#${PANEL_ID} .mhwh-sub .mhwh-mini{text-transform:none;letter-spacing:0;font-weight:400;}
+#${PANEL_ID} .mhwh-sub .mhwh-mini input{padding:0 4px;}
+#${PANEL_ID} .mhwh-sub-top{margin-top:2px;}
+#${PANEL_ID} label{display:flex;align-items:center;gap:6px;margin:3px 0;color:#e6e9ef !important;font:inherit;}
+#${PANEL_ID} summary{cursor:pointer;font-weight:600;font-size:12.5px;user-select:none;padding:2px 0;}
+#${PANEL_ID} summary:hover{color:#9ecbff;}
+#${PANEL_ID} .mhwh-res{display:grid;grid-template-columns:repeat(2,1fr);gap:2px 10px;margin:2px 0;}
+#${PANEL_ID} .mhwh-res span{display:flex;align-items:center;gap:5px;}
+#${PANEL_ID} .mhwh-res img{width:16px;height:16px;border-radius:3px;object-fit:contain;}
+#${PANEL_ID} .mhwh-res b{margin-left:auto;font-weight:600;}
+#${PANEL_ID} .mhwh-golems{margin:4px 0 0;color:#aab2c0;font-size:11px;line-height:1.5;}
+#${PANEL_ID} .mhwh-sub{color:#9ecbff;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;margin:10px 0 4px;padding-bottom:2px;border-bottom:1px solid #303747;}
+#${PANEL_ID} .mhwh-line{display:flex;align-items:center;gap:6px;margin:3px 0;}
+#${PANEL_ID} .mhwh-line select{flex:1;min-width:0;}
+#${PANEL_ID} .mhwh-lbl{flex:none;width:70px;}
+#${PANEL_ID} .mhwh-mini{flex:none;display:flex;align-items:center;gap:4px;color:#aab2c0;}
+#${PANEL_ID} .mhwh-hint{color:#8a93a3;font-size:11px;margin:0 0 4px;}
+#${PANEL_ID} .mhwh-plan{margin:4px 0 0 15px;color:#8a93a3;font-size:11px;line-height:1.45;white-space:pre-line;}
+#${PANEL_ID} .mhwh-mini input{width:46px !important;}
+#${PANEL_ID} label.mhwh-chk{flex:none;gap:3px;margin:3px 0;color:#aab2c0 !important;}
+#${PANEL_ID} label.mhwh-chk input{margin:0;}
+#${PANEL_ID} .mhwh-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:0 8px;}
+#${PANEL_ID} .mhwh-grid label{flex-direction:column;align-items:stretch;gap:2px;margin:0 0 3px;font-size:11px;color:#aab2c0 !important;}
+#${PANEL_ID} .mhwh-grid input{width:100% !important;}
+#${PANEL_ID} select,#${PANEL_ID} input[type=number]{background:#11151b;color:#e6e9ef;border:1px solid #3a4150;border-radius:4px;padding:2px 4px;font:inherit;}
+#${PANEL_ID} input[type=number]{width:60px;}
+#${PANEL_ID} .mhwh-reset{display:block;margin:8px 0 0 auto;background:none;border:0;padding:0;color:#8b93a3;font:inherit;font-size:11px;text-decoration:underline;cursor:pointer;}
+#${PANEL_ID} .mhwh-reset:hover,#${PANEL_ID} .mhwh-reset.mhwh-armed{color:#f85149;}
+#${PANEL_ID} .mhwh-tip div + div{margin-top:3px;}
+#${PANEL_ID} .mhwh-tip b{color:#e6e9ef;}
+#${PANEL_ID} .mhwh-tip{position:absolute;left:8px;right:8px;z-index:3;display:none;pointer-events:none;background:#0d1117;border:1px solid #3a4150;border-radius:6px;padding:6px 8px;font-size:11px;line-height:1.4;box-shadow:0 4px 12px rgba(0,0,0,.5);}
+`;
+
+  const RES = [
+    ['pecan', 'Pecan', 'pecan_pecorino_cheese'], ['glazed', 'Glazed', 'glazed_pecan_pecorino_cheese'],
+    ['cinnamon', 'Cinnamon', 'compressed_cinnamon_coal_stat_item'], ['spirit', 'Spirit', 'festive_spirit_stat_item'],
+    ['head', 'Heads', 'golem_part_head_stat_item'], ['torso', 'Torsos', 'golem_part_torso_stat_item'],
+    ['limb', 'Limbs', 'golem_part_limb_stat_item'], ['snow', 'Snow', 'animate_snow_stat_item'],
+    ['hail', 'Hailstones', 'hailstone_stat_item'], ['shard', 'Shards', 'golem_upgrade_stat_item'],
+    ['hat', 'Hats', 'golem_magical_hat_stat_item'], ['scarf', 'Scarves', 'golden_scarf_stat_item'],
+    ['bell', 'Bells', 'jingle_bell_stat_item'], ['globe', 'Globes', 'frost_globe_cannonball_stat_item'],
+  ];
+
+  const SPIRIT_USES = [
+    ['spiritCannons', 'Cannons', 'Recommended. +1 shield damage per hunt, up to 2 per Hailstone.&#10;Gets Spirit first.'],
+    ['spiritForges', 'Forges', 'Doubles forge progress (2+ forges on): ~3 Cinnamon saved per Spirit.&#10;Only Spirit the cannons will not need.'],
+    ['spiritHill', 'Hill', 'Doubles the Cinnamon (not parts) from Pecan and Glazed on the Hill.&#10;Forges get 2 to 3 times more from each Spirit.'],
+    ['spiritKing', 'King', 'On for the Frost King hunts.'],
+  ];
+
+  const TOGGLES = [
+    ['autoTravel', 'Travel', 'Moves between Cinnamon Hill, the Workshop and the Fortress by what you hold.'],
+    ['autoGolems', 'Golems', 'Claims, upgrades, builds and sends golems; claims the reward track.'],
+    ['autoMachines', 'Machines', 'Switches forges, cannons and Festive Spirit.'],
+    ['autoBait', 'Bait', 'Arms the bait in the order under Settings, Bait.'],
+  ];
+
+  const num = (key, label, tip) => `<label data-tip="${tip}"><span>${label}</span><input type="number" min="0" step="1" data-c="${key}"></label>`;
+
+  const HTML = `
+<div class="mhwh-head"><span class="mhwh-title">❄ ${SCRIPT}</span><button class="mhwh-pause" type="button" data-a="pause" data-tip="Paused: shows what it would do, without acting.&#10;Running: acts."></button><button class="mhwh-min" type="button" title="Minimize">–</button></div>
+<div class="mhwh-body">
+  <div class="mhwh-status"><i class="mhwh-dot"></i><span data-f="status"></span></div>
+  <div class="mhwh-plan" data-f="plan"></div>
+  <div class="mhwh-sec">
+    <div class="mhwh-sub mhwh-sub-top">Auto</div>
+    <div class="mhwh-checks">
+${TOGGLES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${tip}"><input type="checkbox" data-c="${k}">${t}</label>`).join('\n')}
+    </div>
+    <div class="mhwh-sub"><span>Festive Spirit</span><span class="mhwh-mini" data-tip="Never used below this.">Keep <input type="number" min="0" step="1" data-c="spiritKeep"></span></div>
+    <div class="mhwh-checks">
+${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${tip}"><input type="checkbox" data-c="${k}">${t}</label>`).join('\n')}
+    </div>
+    <div class="mhwh-hint" data-f="spiritHint"></div>
+  </div>
+  <details class="mhwh-sec" data-fold="showResources"><summary>Resources</summary>
+    <div class="mhwh-res">${RES.map(([k, n, img]) => `<span><img data-i="${img}" alt="" style="visibility:hidden">${n} <b data-r="${k}"></b></span>`).join('')}</div>
+    <div class="mhwh-golems" data-f="golems"></div>
+  </details>
+  <details class="mhwh-sec" data-fold="showSettings"><summary>Settings</summary>
+    <div class="mhwh-sub">Golems</div>
+    <div class="mhwh-line" data-tip="Where all three golems go."><span class="mhwh-lbl">Destination</span><select data-c="destination"></select></div>
+    <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="Off: never used.&#10;On: one per golem (+3 loot slots)."><span class="mhwh-lbl">Hats</span><input type="checkbox" data-c="useHats"></label><span class="mhwh-mini" data-tip="Never used below this.">Keep <input type="number" min="0" step="1" data-c="hatKeep"></span></div>
+    <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="Off: never used.&#10;On: on your highest-level golem."><span class="mhwh-lbl">Scarves</span><input type="checkbox" data-c="useScarves"></label><span class="mhwh-mini" data-tip="Never used below this.">Keep <input type="number" min="0" step="1" data-c="scarfKeep"></span></div>
+    <div class="mhwh-line" data-tip="Rings a golem home early: 1 bell per hunt it has left.&#10;Never: not used.&#10;End of event: every golem home in the last hours.&#10;Parts waiting: also when parts wait and every slot is busy."><span class="mhwh-lbl">Jingle Bells</span><select data-c="bellMode"><option value="never">Never</option><option value="end">End of event</option><option value="spare">Parts waiting</option></select><span class="mhwh-mini" data-tip="Never used below this, plus 25 per golem out (for the end).">Keep <input type="number" min="0" step="1" data-c="bellKeep"></span></div>
+    <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="When a free slot is missing parts:&#10;crafts them from Snow (head or torso 20, limb 10)&#10;and smashes spare heads and torsos for limbs."><span class="mhwh-lbl" style="width:auto">Parts from Snow</span><input type="checkbox" data-c="snowParts"></label></div>
+    <div class="mhwh-sub">Bait</div>
+    <div class="mhwh-line" data-tip="Farms Pecan; drops no golem parts.&#10;Used wherever Pecan and Glazed are not (order below)."><span class="mhwh-lbl">Standard</span><select data-c="standard">${STANDARD.map(([t, l]) => `<option value="${t}">${l}</option>`).join('')}</select></div>
+    <div class="mhwh-line" data-tip="Drops golem parts; on the Hill also Cinnamon, so best there.&#10;Hill: Hill only; standard cheese elsewhere farms more.&#10;Everywhere: all areas, for a big stock.&#10;Refill: out of Pecan, standard cheese until this many."><span class="mhwh-lbl">Pecan</span><select data-c="pecanWhere"><option value="hill">Hill</option><option value="all">Everywhere</option></select><span class="mhwh-mini">Refill <input type="number" min="0" step="1" data-c="pecanMin"></span></div>
+    <div class="mhwh-line" data-tip="~30% more drops than Pecan; used first where allowed.&#10;With Spirit: on the Hill while Spirit is on there.&#10;Hill: every Hill hunt.&#10;Everywhere: all areas.&#10;Never: not used."><span class="mhwh-lbl">Glazed</span><select data-c="glazedMode"><option value="hill">With Spirit</option><option value="first">Hill</option><option value="all">Everywhere</option><option value="never">Never</option></select><span class="mhwh-mini" data-tip="Never used below this (it sells on the market).">Keep <input type="number" min="0" step="1" data-c="glazedKeep"></span></div>
+    <div class="mhwh-hint" data-f="baitHint" style="white-space:pre-line"></div>
+    <div class="mhwh-sub">Travel</div>
+    <div class="mhwh-line" data-tip="Goes to forge at this much Cinnamon, while parts for 3 golems are short.&#10;Out of Pecan: goes anyway."><span class="mhwh-lbl">Workshop at</span><input type="number" min="0" step="1" data-c="cinnamonGo"><span class="mhwh-mini">Cinnamon</span></div>
+    <div class="mhwh-line" data-tip="Goes to fire the cannons at this many Hailstones.&#10;Only sets how often: the shield keeps its damage."><span class="mhwh-lbl">Fortress at</span><input type="number" min="0" step="1" data-c="fortressGo"><span class="mhwh-mini">Hailstones</span></div>
+    <div class="mhwh-sub">Cannons</div>
+    <div class="mhwh-line" data-tip="The drops you want: each Hailstone adds one of its cannon's item.&#10;How many fire at once is worked out (below)."><span class="mhwh-lbl">Fire</span><label class="mhwh-chk"><input type="checkbox" data-c="fireCinnamon">Cinnamon</label><label class="mhwh-chk"><input type="checkbox" data-c="fireSnow">Snow</label><label class="mhwh-chk"><input type="checkbox" data-c="fireCharm">Charm</label></div>
+    <div class="mhwh-hint" data-f="cannonHint"></div>
+    <button class="mhwh-reset" type="button" data-a="reset" data-tip="Every setting and Pause. Click twice.">Reset to defaults</button>
+  </details>
+</div>`;
+
+  let panel = null;
+
+  function initTooltips() {
+    const tip = document.createElement('div');
+    tip.className = 'mhwh-tip';
+    panel.appendChild(tip);
+    let timer = null;
+    const hide = () => { clearTimeout(timer); tip.style.display = 'none'; };
+    panel.addEventListener('mouseover', (e) => {
+      const row = e.target.closest('[data-tip]');
+      if (!row || row.contains(e.relatedTarget)) return;
+      hide();
+      timer = setTimeout(() => {
+        tip.textContent = '';
+        for (const ln of row.dataset.tip.split('\n')) {
+          const div = document.createElement('div');
+          const m = ln.match(/^([A-Z][\w ]{0,18}):\s(.*)$/);
+          if (m) { const b = document.createElement('b'); b.textContent = `${m[1]}: `; div.append(b, m[2]); } else div.textContent = ln;
+          tip.appendChild(div);
+        }
+        tip.style.display = 'block';
+        const p = panel.getBoundingClientRect();
+        const r = row.getBoundingClientRect();
+        const below = r.bottom - p.top + 4;
+        const up = r.top - p.top - tip.offsetHeight - 4;
+        tip.style.top = `${below + tip.offsetHeight <= p.height || up < 0 ? below : up}px`;
+      }, 350);
+    });
+    panel.addEventListener('mouseout', (e) => { const row = e.target.closest('[data-tip]'); if (row && !row.contains(e.relatedTarget)) hide(); });
+  }
+
+  function fillDestinations() {
+    const sel = panel.querySelector('[data-c="destination"]');
+    const s = readState();
+    if (!s || sel.options.length > 1) return;
+    const groups = Object.values(s.destinations).filter((r) => (r.environments || []).length);
+    if (!groups.length) return;
+    sel.textContent = '';
+    for (const r of groups) {
+      const og = document.createElement('optgroup');
+      og.label = r.name;
+      for (const e of r.environments) {
+        const o = new Option(e.name, e.type);
+        if (!destAllowed(s, e.type)) { o.disabled = true; o.textContent = `${e.name} (${e.title_name})`; }
+        og.appendChild(o);
+      }
+      sel.appendChild(og);
+    }
+    sel.value = cfg.destination;
+  }
+
+  function buildPanel() {
+    if (document.getElementById(PANEL_ID)) return;
+    const style = document.createElement('style');
+    style.textContent = CSS;
+    document.head.appendChild(style);
+    panel = document.createElement('div');
+    panel.id = PANEL_ID;
+    panel.innerHTML = HTML;
+    if (cfg.minimized) panel.classList.add('mhwh-collapsed');
+    document.body.appendChild(panel);
+    initTooltips();
+    const destSel = panel.querySelector('[data-c="destination"]');
+    destSel.appendChild(new Option(cfg.destination, cfg.destination));
+    fillDestinations();
+
+    const minBtn = panel.querySelector('.mhwh-min');
+    minBtn.textContent = cfg.minimized ? '+' : '–';
+    minBtn.addEventListener('click', () => {
+      cfg.minimized = !cfg.minimized;
+      panel.classList.toggle('mhwh-collapsed', cfg.minimized);
+      minBtn.textContent = cfg.minimized ? '+' : '–';
+      saveConfig();
+    });
+    for (const el of panel.querySelectorAll('[data-fold]')) {
+      el.open = !!cfg[el.dataset.fold];
+      el.addEventListener('toggle', () => { cfg[el.dataset.fold] = el.open; saveConfig(); });
+    }
+    const syncInputs = () => {
+      for (const el of panel.querySelectorAll('[data-c]')) {
+        if (el.type === 'checkbox') el.checked = !!cfg[el.dataset.c]; else el.value = cfg[el.dataset.c];
+      }
+    };
+    syncInputs();
+    for (const el of panel.querySelectorAll('[data-c]')) {
+      const key = el.dataset.c;
+      el.addEventListener('change', () => {
+        if (el.type === 'checkbox') cfg[key] = el.checked;
+        else if (el.type === 'number') { const n = Math.max(0, Math.floor(toNum(el.value))); cfg[key] = n; el.value = n; }
+        else cfg[key] = el.value;
+        saveConfig();
+        rt.backoff = {};
+        scheduleTick(300);
+      });
+    }
+    const pauseBtn = panel.querySelector('[data-a="pause"]');
+    const showPause = () => {
+      pauseBtn.textContent = cfg.dryRun ? '❚❚ Paused' : '▶ Running';
+      pauseBtn.classList.toggle('mhwh-running', !cfg.dryRun);
+    };
+    showPause();
+    pauseBtn.addEventListener('click', () => {
+      cfg.dryRun = !cfg.dryRun;
+      saveConfig();
+      showPause();
+      log(cfg.dryRun ? 'Paused' : 'Running');
+      rt.backoff = {};
+      scheduleTick(300);
+    });
+    const resetBtn = panel.querySelector('[data-a="reset"]');
+    let resetTimer = null;
+    resetBtn.addEventListener('click', () => {
+      if (!resetBtn.classList.contains('mhwh-armed')) {
+        resetBtn.classList.add('mhwh-armed');
+        resetBtn.textContent = 'Click again to reset';
+        resetTimer = setTimeout(() => { resetBtn.classList.remove('mhwh-armed'); resetBtn.textContent = 'Reset to defaults'; }, 4000);
+        return;
+      }
+      clearTimeout(resetTimer);
+      for (const k of Object.keys(DEFAULTS)) if (k !== 'minimized' && !k.startsWith('show')) cfg[k] = DEFAULTS[k];
+      saveConfig();
+      syncInputs();
+      showPause();
+      resetBtn.classList.remove('mhwh-armed');
+      resetBtn.textContent = 'Reset to defaults';
+      log('Settings reset to defaults');
+      rt.backoff = {};
+      scheduleTick(300);
+    });
+  }
+
+  // Sits next to the Skyport Autopilot's panel when that one is on the page, else at the edge.
+  function placePanel() {
+    const sky = document.getElementById('mhcs-panel');
+    const r = sky && sky.isConnected && getComputedStyle(sky).display !== 'none' ? sky.getBoundingClientRect() : null;
+    const right = r && r.width ? Math.max(10, Math.round(window.innerWidth - r.left + 10)) : 10;
+    const want = `${right}px`;
+    if (panel.style.right !== want) panel.style.right = want;
+  }
+
+  // Resource icons: the game's own thumbnails, from the quest's item list, else the inventory (asked once).
+  const thumbs = {};
+  let thumbsAsked = false;
+  const thumbOf = (o) => o && (o.thumbnail_transparent || o.thumbnail || o.image_trans || o.image || '');
+  function fillIcons() {
+    const q = getQuest();
+    const qi = (q && q.items) || {};
+    const missing = [];
+    for (const img of panel.querySelectorAll('img[data-i]')) {
+      const type = img.dataset.i;
+      const url = thumbOf(qi[type]) || thumbs[type];
+      if (url) { if (img.getAttribute('src') !== url) { img.src = url; img.style.visibility = ''; } } else missing.push(type);
+    }
+    const UI = window.hg && hg.utils && hg.utils.UserInventory;
+    if (!missing.length || thumbsAsked || !UI || !UI.getItems) return;
+    thumbsAsked = true;
+    try {
+      UI.getItems(missing, (list) => {
+        for (const it of list || []) if (it && it.type && thumbOf(it)) thumbs[it.type] = thumbOf(it);
+        fillIcons();
+      }, () => {});
+    } catch (e) { /* inventory unavailable */ }
+  }
+
+  function updateUI() {
+    if (!panel) return;
+    placePanel();
+    const { kind, lead, detail } = rt.status;
+    const line = panel.querySelector('[data-f="status"]');
+    line.textContent = '';
+    const b = document.createElement('b');
+    b.textContent = lead;
+    line.appendChild(b);
+    if (detail) line.appendChild(document.createTextNode(` · ${detail}`));
+    for (const dot of panel.querySelectorAll('.mhwh-dot')) dot.style.setProperty('--c', `var(--${kind})`);
+
+    const s = readState();
+    panel.classList.toggle('mhwh-away', !s);
+    if (!s) return;
+    fillDestinations();
+    for (const el of panel.querySelectorAll('[data-r]')) el.textContent = Number(s.items[el.dataset.r] || 0).toLocaleString();
+    fillIcons();
+    const shield = s.shield != null ? s.shield : mem.shield;
+    const lines = s.golems.map((g) => `Golem ${g.slot + 1} · L${g.level} · ${g.canClaim ? 'back, ready to claim' : g.out ? `${g.where}, ${g.huntsLeft} hunts left` : 'home'}`);
+    lines.push(`Shield ${shield == null ? '?' : shield}/${SHIELD_MAX}${mem.fkEscapes ? ` · Frost King escapes ${mem.fkEscapes}` : ''} · Track ${toNum(s.track.progress)} golems`);
+    panel.querySelector('[data-f="golems"]').textContent = lines.join('\n');
+    panel.querySelector('[data-f="golems"]').style.whiteSpace = 'pre-line';
+    panel.querySelector('[data-f="cannonHint"]').textContent = cannonHint(s);
+    panel.querySelector('[data-f="baitHint"]').textContent = baitHint();
+    const plan = outlook(s, mem, cfg);
+    const sh = panel.querySelector('[data-f="spiritHint"]');
+    sh.textContent = plan[0].replace(/^Spirit: /, '');
+    const ahead = Math.round(spiritBudget(s, cfg).hail);
+    sh.dataset.tip = `Cannons keep ~1 Spirit per Hailstone still to come: ~${ahead}.
+The rest goes to the other ticks.`;
+    panel.querySelector('[data-f="plan"]').textContent = plan.slice(1).join('\n');
+  }
+
+  // The bait order, first choice first, in words.
+  function baitHint() {
+    const std = (BAIT_LABEL[cfg.standard] || 'standard').replace('SUPER|brie+', 'SB+');
+    const g = cfg.glazedMode;
+    const hill = [g === 'hill' ? 'Glazed (with Spirit)' : (g === 'first' || g === 'all') ? 'Glazed' : '', 'Pecan', std].filter(Boolean);
+    const away = [g === 'all' ? 'Glazed' : '', cfg.pecanWhere === 'all' ? 'Pecan' : '', std].filter(Boolean);
+    return `Hill: ${hill.join(' > ')}\nWorkshop, Fortress: ${away.join(' > ')}`;
+  }
+
+  // What the Fortress would fire now, in words.
+  function cannonHint(s) {
+    // As if at the Fortress with the shield up and Hailstones for every cannon.
+    const f = Object.assign({}, s, { shield: s.shield || mem.shield || SHIELD_MAX, items: Object.assign({}, s.items, { hail: Math.max(s.items.hail, CANNONS.length) }) });
+    if (!cannonOrder(f, cfg).length) return 'No cannon ticked: no Fortress runs';
+    const plan = cannonPlan(f, cfg);
+    const k = cannonCount(f, cfg);
+    const names = plan.map((x) => x[0].toUpperCase() + x.slice(1)).join(' + ');
+    const dmg = damagePerHail(plan.length, k.kind !== 'none', mem.spiritEach);
+    const each = Number(dmg.toFixed(2));
+    if (k.kind === 'none') {
+      return cfg.spiritCannons ? `${names} · 1 damage per Hailstone (no Spirit above Keep)`
+        : `${names} · 1 damage per Hailstone · Recommended: tick Spirit Cannons for up to 2`;
+    }
+    const tail = k.kind === 'one' || k.kind === 'each' ? ', the most' : ' (2 with one Spirit per Hailstone)';
+    return `${names} + Spirit · ${each} damage per Hailstone${tail}`;
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Start
+   * ------------------------------------------------------------------ */
+  function init() {
+    buildPanel();
+    const $ = window.jQuery;
+    if ($ && $.fn) {
+      $(document).ajaxComplete((ev, xhr, settings) => {
+        const url = (settings && settings.url) || '';
+        if (/turn\.php/i.test(url)) { noteHunt(); scheduleTick(1500); }
+        else if (/winter_hunt|changetrap|travel|purchase/i.test(url)) scheduleTick(2000);
+        updateUI();
+      });
+    }
+    setInterval(() => { if (!rt.tickTimer) tick(); }, HEARTBEAT_MS);
+    setInterval(placePanel, 2000);   // the Skyport panel may load later or be switched off
+    window.addEventListener('resize', placePanel);
+    scheduleTick(2000);
+    // Console handle; busy() is read by the Auto Horn and the Auto Disarm/Swap Bait scripts.
+    window.mhWinterHunt = {
+      state: readState, mem, config: cfg, tick: () => scheduleTick(0),
+      busy: () => rt.busy || (rt.pending && Date.now() - rt.pendingSince < PENDING_MAX_MS),
+      decide: () => { const s = readState(); return s && decide(s, { cfg, mem, backedOff }); },
+    };
+    console.log(`[${SCRIPT}] Loaded`);
+  }
+
+  waitFor(() => window.user && document.body && document.head, 30000, 500).then((ok) => {
+    if (ok) init();
+    else console.warn(`[${SCRIPT}] window.user never appeared, not starting`);
+  });
+})();
