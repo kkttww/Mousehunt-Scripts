@@ -127,6 +127,9 @@
     hatKeep: 0,
     useScarves: false,
     scarfKeep: 0,
+    sbKeepGoing: false,        // Snowball Showdown: start the next board when one is cleared
+    sbKeep: 0,                 // Snowball Showdown: stop throwing at this many snowballs
+    sbDeluxe: false,           // Snowball Showdown: new boards are Deluxe (one Upgrade Dust) while any is held
     minimized: false,
     showResources: true,
     showSettings: false,
@@ -1273,10 +1276,229 @@ The rest goes to the other ticks.`;
   }
 
   /* ------------------------------------------------------------------ *
+   * Snowball Showdown solver (a bar in the game's Showdown window)
+   * Independent of the Autopilot: runs while it is paused and never sets busy().
+   * ------------------------------------------------------------------ */
+  const SB_BAR = 'mhwh-sb';
+  const SB_GAP_MS = 300;
+  const SB_TIMEOUT_MS = 15000;
+  const SB_TIP = {
+    solve: 'Throws for you until this board is cleared',
+    stop: 'Stops after the current throw',
+    keepGoing: 'When a board is cleared, starts the next and solves it too',
+    keep: 'Stops throwing at this many snowballs',
+    deluxe: 'New boards use one Upgrade Dust: 50 SB+ and 3 to 10 times the prizes',
+    noDust: 'You have no Upgrade Dust: new boards are Normal',
+  };
+  function makeShowdown() {
+    let game = null;
+    let running = false;
+    let stopAsked = false;
+    let note = '';
+    const run = { boards: 0, throws: 0 };
+    let waiter = null;
+    const throwsOn = (g) => (g && g.board_rows ? g.board_rows.flatMap((r) => r.data).filter((c) => c.status !== 'available').length : 0);
+
+    // Every Showdown answer, the game's own clicks included; jQuery runs this after the game redrew.
+    function onAnswer(data) {
+      if (!data || !data.snowball_showdown_game) return;
+      game = data.snowball_showdown_game;
+      if (waiter) { const w = waiter; waiter = null; w(game); }
+      render();
+    }
+    function nextAnswer() {
+      return new Promise((resolve, reject) => {
+        const t = setTimeout(() => { waiter = null; reject(new Error('no answer from the server')); }, SB_TIMEOUT_MS);
+        waiter = (g) => { clearTimeout(t); resolve(g); };
+      });
+    }
+    const popup = () => $1('.snowballShowdownViewPopup');
+    // Clicks the game's own button so its window stays in step, then waits for the answer.
+    async function press(el) {
+      if (!el) throw new Error('button not found');
+      const answer = nextAnswer();
+      el.click();
+      return answer;
+    }
+
+    async function solve() {
+      if (running) return;
+      running = true;
+      stopAsked = false;
+      note = '';
+      run.boards = 0; run.throws = 0;
+      render();
+      let why = '';
+      try {
+        for (;;) {
+          if (stopAsked) { why = 'Stopped'; break; }
+          if (!document.getElementById(SB_BAR) || !popup()) { why = 'Window closed'; break; }
+          if (!game) { why = 'Board not loaded yet, try again'; break; }
+          if (!game.is_active || game.is_complete) {
+            if (run.boards && !cfg.sbKeepGoing) { why = 'Board cleared'; break; }
+            const left = toNum(game.num_snowballs);
+            if (left <= cfg.sbKeep) { why = left ? 'Reached Stop at' : 'Out of snowballs'; break; }
+            const deluxe = cfg.sbDeluxe && toNum(game.num_upgrade) > 0;
+            const btn = $1(`.snowballShowdownView-newGameButton.${deluxe ? 'premium' : 'default'}`, popup());
+            await press(btn);
+            if (!game.is_active) { why = 'Could not start a board'; break; }
+            continue;
+          }
+          const left = toNum(game.num_snowballs);
+          if (left <= cfg.sbKeep) { why = left ? 'Reached Stop at' : 'Out of snowballs'; break; }
+          const v = showdownPick(game);
+          if (v === null) { why = 'Nothing to throw at'; break; }
+          await press($1(`.snowballShowdownView-layer.tiles .snowballShowdownView-board-row-cell-button[data-index="${v}"]`, popup()));
+          if (game.is_complete) { run.boards += 1; run.throws += throwsOn(game); }
+          await sleep(SB_GAP_MS);
+        }
+      } catch (e) {
+        why = `Error: ${e.message}`;
+      }
+      running = false;
+      note = why;
+      render();
+    }
+
+    function render() {
+      const bar = document.getElementById(SB_BAR);
+      if (!bar) return;
+      bar.dataset.mood = running ? 'run' : /^Error/.test(note) ? 'err' : note ? 'stop' : 'idle';
+      const go = bar.querySelector('[data-a="go"]');
+      go.textContent = running ? 'Stop' : 'Solve';
+      go.dataset.tip = running ? SB_TIP.stop : SB_TIP.solve;
+      const live = game && game.is_active && !game.is_complete;
+      const f = showdownFound(game);
+      bar.querySelector('[data-a="board"]').textContent = live
+        ? `${f.found} of ${f.total} shapes · throw ${throwsOn(game)}${game.is_upgraded ? ' · Deluxe' : ''}`
+        : 'No board in play';
+      const dust = game ? toNum(game.num_upgrade) : null;
+      const dl = bar.querySelector('[data-a="deluxe"]');
+      bar.querySelector('[data-a="dustN"]').textContent = `(${dust === null ? '?' : dust})`;
+      dl.classList.toggle('mhwh-sb-none', dust === 0);
+      dl.dataset.tip = dust === 0 ? SB_TIP.noDust : SB_TIP.deluxe;
+      const sum = run.boards ? `${run.boards} board${run.boards > 1 ? 's' : ''}, avg ${(run.throws / run.boards).toFixed(1)} throws` : '';
+      bar.querySelector('[data-a="status"]').textContent = [note, sum].filter(Boolean).join(' · ') || 'Throws where the hidden shapes most likely are.';
+      const p = popup();
+      if (!p) return;
+      p.classList.toggle('mhwh-sb-busy', running);
+      p.querySelectorAll('.mhwh-sb-best').forEach((el) => el.classList.remove('mhwh-sb-best'));
+      const v = live ? showdownPick(game) : null;
+      const cell = v === null ? null : $1(`.snowballShowdownView-layer.tiles .snowballShowdownView-board-row-cell[data-index="${v}"]`, p);
+      if (cell) cell.classList.add('mhwh-sb-best');
+    }
+
+    function addStyle() {
+      if (document.getElementById(`${SB_BAR}-style`)) return;
+      const st = document.createElement('style');
+      st.id = `${SB_BAR}-style`;
+      st.textContent = `
+#${SB_BAR}{--c:#8b949e;position:relative;margin:6px 10px;padding:7px 10px;background:#161b22;color:#e6e9ef;border:1px solid #3a4150;border-radius:8px;
+  font:12px/1.4 -apple-system,Segoe UI,Roboto,Arial,sans-serif;text-align:left;}
+#${SB_BAR}[data-mood=run]{--c:#56d364;}
+#${SB_BAR}[data-mood=stop]{--c:#e3b341;}
+#${SB_BAR}[data-mood=err]{--c:#ff7b72;}
+#${SB_BAR} .mhwh-sb-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+#${SB_BAR} .mhwh-sb-row + .mhwh-sb-row{margin-top:6px;}
+#${SB_BAR} .mhwh-sb-title{display:inline-flex;align-items:center;gap:7px;font-weight:600;white-space:nowrap;}
+#${SB_BAR} .mhwh-sb-dot{width:8px;height:8px;border-radius:50%;background:var(--c);box-shadow:0 0 0 3px color-mix(in srgb,var(--c) 20%,transparent);}
+#${SB_BAR} [data-a=board]{color:#aab2c0;white-space:nowrap;}
+#${SB_BAR} .mhwh-sb-go{margin-left:auto;min-width:64px;height:24px;padding:0 14px;border-radius:999px;cursor:pointer;font:600 12px/22px -apple-system,Segoe UI,Roboto,Arial,sans-serif;
+  border:1px solid #2f81f7;background:#2f81f7;color:#fff;}
+#${SB_BAR}[data-mood=run] .mhwh-sb-go{background:transparent;border-color:#56d364;color:#56d364;}
+#${SB_BAR} label{display:inline-flex;align-items:center;gap:5px;margin:0;white-space:nowrap;cursor:pointer;color:#c9d1d9;font:inherit;}
+#${SB_BAR} input[type=checkbox]{margin:0;cursor:pointer;}
+#${SB_BAR} input[type=number]{width:52px;padding:1px 4px;background:#11151b;color:#e6e9ef;border:1px solid #3a4150;border-radius:4px;font:inherit;}
+#${SB_BAR} label.mhwh-sb-none{color:#6e7681;}
+#${SB_BAR} [data-a=status]{margin-top:6px;padding-top:5px;border-top:1px solid #303747;color:#8a93a3;font-size:11px;}
+#${SB_BAR} .mhwh-sb-tip{position:absolute;z-index:5;display:none;max-width:260px;pointer-events:none;padding:6px 8px;border-radius:6px;
+  background:#0d1117;color:#e6e9ef;border:1px solid #3a4150;font-size:11px;line-height:1.4;box-shadow:0 4px 12px rgba(0,0,0,.5);}
+.snowballShowdownViewPopup .snowballShowdownView-board-row-cell.mhwh-sb-best{box-shadow:inset 0 0 0 3px #2f81f7;border-radius:4px;}
+.snowballShowdownViewPopup.mhwh-sb-busy .snowballShowdownView-board-row-cell-button,
+.snowballShowdownViewPopup.mhwh-sb-busy .snowballShowdownView-newGameButton{pointer-events:none;}`;
+      document.head.appendChild(st);
+    }
+
+    function wireTips(bar) {
+      const tip = bar.querySelector('.mhwh-sb-tip');
+      const show = (e) => {
+        const el = e.target.closest('[data-tip]');
+        if (!el || !bar.contains(el)) return;
+        tip.textContent = el.dataset.tip;
+        tip.style.display = 'block';
+        const b = bar.getBoundingClientRect();
+        const r = el.getBoundingClientRect();
+        tip.style.left = `${Math.min(Math.max(0, r.left - b.left), b.width - tip.offsetWidth)}px`;
+        tip.style.top = `${r.bottom - b.top + 6}px`;
+      };
+      const hide = () => { tip.style.display = 'none'; };
+      bar.addEventListener('mouseover', show);
+      bar.addEventListener('focusin', show);
+      bar.addEventListener('mouseout', (e) => { if (!e.relatedTarget || !bar.contains(e.relatedTarget) || !e.relatedTarget.closest('[data-tip]')) hide(); });
+      bar.addEventListener('focusout', hide);
+    }
+
+    function addBar(p) {
+      if (document.getElementById(SB_BAR)) return;
+      const view = $1('.snowballShowdownView', p);
+      if (!view || !$1('.snowballShowdownView-board', view)) return;
+      addStyle();
+      if (!running) note = '';
+      const bar = document.createElement('div');
+      bar.id = SB_BAR;
+      bar.innerHTML = `
+<div class="mhwh-sb-row">
+  <span class="mhwh-sb-title"><span class="mhwh-sb-dot"></span>Showdown Solver</span>
+  <span data-a="board"></span>
+  <button type="button" class="mhwh-sb-go" data-a="go">Solve</button>
+</div>
+<div class="mhwh-sb-row">
+  <label data-tip="${SB_TIP.keepGoing}"><input type="checkbox" data-c="sbKeepGoing"> Keep going</label>
+  <label data-tip="${SB_TIP.keep}">Stop at <input type="number" min="0" step="1" data-c="sbKeep"> snowballs</label>
+  <label data-a="deluxe"><input type="checkbox" data-c="sbDeluxe"> Deluxe <span data-a="dustN">(?)</span></label>
+</div>
+<div data-a="status" aria-live="polite"></div>
+<div class="mhwh-sb-tip" role="tooltip"></div>`;
+      view.after(bar);   // below the game view: its new-board dialog covers the whole view
+      bar.querySelector('[data-c="sbKeepGoing"]').checked = cfg.sbKeepGoing;
+      bar.querySelector('[data-c="sbDeluxe"]').checked = cfg.sbDeluxe;
+      bar.querySelector('[data-c="sbKeep"]').value = cfg.sbKeep;
+      bar.addEventListener('change', (e) => {
+        const k = e.target.dataset.c;
+        if (!k) return;
+        cfg[k] = e.target.type === 'checkbox' ? e.target.checked : Math.max(0, Math.floor(Number(e.target.value) || 0));
+        if (k === 'sbKeep') e.target.value = cfg.sbKeep;
+        saveConfig();
+      });
+      bar.querySelector('[data-a="go"]').addEventListener('click', () => {
+        if (running) { stopAsked = true; return; }
+        solve();
+      });
+      wireTips(bar);
+      render();
+    }
+
+    function start() {
+      const $ = window.jQuery;
+      if ($ && $.fn) {
+        $(document).ajaxSuccess((ev, xhr, settings, data) => {
+          if (/snowball_showdown\.php/i.test((settings && settings.url) || '')) onAnswer(data || (xhr && xhr.responseJSON));
+        });
+      }
+      const find = () => { const p = popup(); if (p && $1('.snowballShowdownView-board', p)) addBar(p); };
+      new MutationObserver(find).observe(document.body, { childList: true, subtree: true });
+      find();
+    }
+    return { start, solve, state: () => ({ game, running, note, run }) };
+  }
+  const showdown = makeShowdown();
+
+  /* ------------------------------------------------------------------ *
    * Start
    * ------------------------------------------------------------------ */
   function init() {
     buildPanel();
+    showdown.start();
     const $ = window.jQuery;
     if ($ && $.fn) {
       $(document).ajaxComplete((ev, xhr, settings) => {
@@ -1292,7 +1514,7 @@ The rest goes to the other ticks.`;
     scheduleTick(2000);
     // Console handle; busy() is read by the Auto Horn and the Auto Disarm/Swap Bait scripts.
     window.mhWinterHunt = {
-      state: readState, mem, config: cfg, tick: () => scheduleTick(0),
+      state: readState, mem, config: cfg, tick: () => scheduleTick(0), showdown,
       busy: () => rt.busy || (rt.pending && Date.now() - rt.pendingSince < PENDING_MAX_MS),
       decide: () => { const s = readState(); return s && decide(s, { cfg, mem, backedOff }); },
     };
