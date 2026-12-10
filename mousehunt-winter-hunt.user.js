@@ -127,6 +127,7 @@
     hatKeep: 0,
     useScarves: false,
     scarfKeep: 0,
+    sbBar: true,               // Snowball Showdown: show the solver bar in the Showdown window
     sbKeepGoing: false,        // Snowball Showdown: start the next board when one is cleared
     sbKeep: 0,                 // Snowball Showdown: stop throwing at this many snowballs
     sbDeluxe: false,           // Snowball Showdown: new boards are Deluxe (one Upgrade Dust) while any is held
@@ -1053,6 +1054,8 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
     <div class="mhwh-sub">Cannons</div>
     <div class="mhwh-line" data-tip="The drops you want: each Hailstone adds one of its cannon's item.&#10;How many fire at once is worked out (below)."><span class="mhwh-lbl">Fire</span><label class="mhwh-chk"><input type="checkbox" data-c="fireCinnamon">Cinnamon</label><label class="mhwh-chk"><input type="checkbox" data-c="fireSnow">Snow</label><label class="mhwh-chk"><input type="checkbox" data-c="fireCharm">Charm</label></div>
     <div class="mhwh-hint" data-f="cannonHint"></div>
+    <div class="mhwh-sub">Snowball Showdown</div>
+    <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="Shows the Solve bar in the Snowball Showdown window.&#10;Off: no bar. It only throws when you press Solve."><span class="mhwh-lbl" style="width:auto">Solver bar</span><input type="checkbox" data-c="sbBar"></label></div>
     <button class="mhwh-reset" type="button" data-a="reset" data-tip="Every setting and Pause. Click twice.">Reset to defaults</button>
   </details>
 </div>`;
@@ -1148,6 +1151,7 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
         else if (el.type === 'number') { const n = Math.max(0, Math.floor(toNum(el.value))); cfg[key] = n; el.value = n; }
         else cfg[key] = el.value;
         saveConfig();
+        if (key === 'sbBar') showdown.sync();
         rt.backoff = {};
         scheduleTick(300);
       });
@@ -1180,6 +1184,7 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
       saveConfig();
       syncInputs();
       showPause();
+      showdown.sync();
       resetBtn.classList.remove('mhwh-armed');
       resetBtn.textContent = 'Reset to defaults';
       log('Settings reset to defaults');
@@ -1493,11 +1498,24 @@ The rest goes to the other ticks.`;
           if (/snowball_showdown\.php/i.test((settings && settings.url) || '')) onAnswer(data || (xhr && xhr.responseJSON));
         });
       }
-      const find = () => { const p = popup(); if (p && $1('.snowballShowdownView-board', p)) addBar(p); };
       new MutationObserver(find).observe(document.body, { childList: true, subtree: true });
       find();
     }
-    return { start, solve, state: () => ({ game, running, note, run }) };
+    function find() {
+      const p = popup();
+      if (cfg.sbBar !== false && p && $1('.snowballShowdownView-board', p)) addBar(p);
+    }
+    // Settings: Solver bar on or off. Off stops a run and takes the bar and its marks away.
+    function sync() {
+      if (cfg.sbBar !== false) { find(); return; }
+      if (running) stopAsked = true;
+      const bar = document.getElementById(SB_BAR);
+      if (bar) bar.remove();
+      document.querySelectorAll('.mhwh-sb-best').forEach((el) => el.classList.remove('mhwh-sb-best'));
+      const p = popup();
+      if (p) p.classList.remove('mhwh-sb-busy');
+    }
+    return { start, sync, solve, state: () => ({ game, running, note, run }) };
   }
   const showdown = makeShowdown();
 
