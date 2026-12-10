@@ -690,6 +690,13 @@
     return { found: rewards.filter((r) => r.status === 'complete').length, total: rewards.length };
   }
 
+  // Snowball Showdown: did the throw at cell value v land? A refused throw comes back with the cell still open.
+  function showdownLanded(game, v) {
+    if (!game || game.is_complete || !game.is_active) return true;
+    const c = (game.board_rows || []).flatMap((r) => r.data).find((x) => x.value === v);
+    return !c || c.status !== 'available';
+  }
+
   // Snowball Showdown: the cell value to throw at, or null. Every placement (every rotation) of each
   // shape not found yet that touches no miss and no finished cell counts for its open cells; with open
   // hits, only placements over them count, 20x per hit covered, so a shape is finished before searching
@@ -1349,6 +1356,7 @@ The rest goes to the other ticks.`;
           const v = showdownPick(game);
           if (v === null) { why = 'Nothing to throw at'; break; }
           await press($1(`.snowballShowdownView-layer.tiles .snowballShowdownView-board-row-cell-button[data-index="${v}"]`, popup()));
+          if (!showdownLanded(game, v)) { why = 'Error: throw not accepted'; break; }
           if (game.is_complete) { run.boards += 1; run.throws += throwsOn(game); }
           await sleep(SB_GAP_MS);
         }
