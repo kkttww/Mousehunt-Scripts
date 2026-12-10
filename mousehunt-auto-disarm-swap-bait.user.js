@@ -2,7 +2,7 @@
 // @name         MouseHunt Auto Disarm/Swap Bait (Kane)
 // @author       Kane
 // @namespace    https://greasyfork.org/en/users/979741
-// @version      5.6
+// @version      5.7
 // @description  Disarms your trap or swaps to the cheese you choose when your bait drops to a set quantity. Waits for confirmation, retries if the game refuses, and pauses during King's Rewards. Pairs with MouseHunt Auto Horn & KR Solver (Kane) and Cerulean Skyport Autopilot (Kane).
 // @match        https://mousehuntgame.com/*
 // @match        https://www.mousehuntgame.com/*
