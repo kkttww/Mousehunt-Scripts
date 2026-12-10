@@ -9,7 +9,7 @@ Tampermonkey userscripts for [MouseHunt](https://www.mousehuntgame.com).
 | [Cerulean Skyport Autopilot](cerulean-skyport-autopilot.user.js) | Launches shipments, swaps bait, crafts cheese and starts raids at Cerulean Skyport. | MIT |
 | [Spooky Shuffle Solver](mousehunt-spooky-shuffle.user.js) | Solves the Halloween Spooky Shuffle from a button in its window, board after board. | MIT |
 | [Market Advisor](mousehunt-market-advisor.user.js) | Adds an Advisor tab to the Marketplace: what your chest loot sells for after the tariff, what map auras cost per day, and items worth flipping. Read only. | MIT |
-| [Winter Hunt Autopilot](mousehunt-winter-hunt.user.js) | Plays the Great Winter Hunt: travel, bait, forges, cannons, Festive Spirit and Snow Golems. Starts paused. | MIT |
+| [Winter Hunt Autopilot](mousehunt-winter-hunt.user.js) | Plays the Great Winter Hunt: travel, bait, forges, cannons, Festive Spirit and Snow Golems. Solves Snowball Showdown boards from a Solve button in the Showdown window. Starts paused. | MIT |
 
 ## Install
 
