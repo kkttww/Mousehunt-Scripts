@@ -43,6 +43,7 @@
   const FAIL_BACKOFF_MS = 60000;
   const PENDING_MAX_MS = 20000;
   const SHIELD_MAX = 36;
+  const FLEET_MAX = 10;              // Winter Sky Raid fleet health before the first visit (seen 10 / 10)
   const TRIP_HUNTS = 25;             // a golem's trip
   const HUNTS_PER_HOUR = 4;          // horn every 15 minutes
   const PLAN_GOLEMS = 3;             // forges work toward the parts for this many golems (one per slot)
@@ -437,8 +438,13 @@
   function pickArea(s, m, c) {
     const health = s.area === 'fortress' && s.shield != null ? s.shield : (m.shield != null ? m.shield : SHIELD_MAX);
     if (health <= 0) return { area: 'fortress', why: 'Frost King is up' };
+    const sky = skyAllowed(s, c);
+    const fleet = fleetHealth(s, m);
+    if (sky && fleet <= 0) return { area: 'sky', why: 'Captain Crook is up' };
+    if (sky && s.area === 'sky' && s.items.globe > 0) return { area: 'sky', why: `firing at the fleet (${fleet} HP)` };
     const hail = cannonOrder(s, c).length ? usableHail(s, c) : 0;   // no cannon ticked: no Fortress runs
     if (s.area === 'fortress' && hail > 0) return { area: 'fortress', why: `breaking the shield (${health} HP)` };
+    if (sky && s.items.globe >= fleet) return { area: 'sky', why: `${s.items.globe} Cannonballs for the fleet (${fleet} HP)` };
     const need = hailToBreak(health, s, c);
     if (hail > 0 && (hail >= Math.min(need, Math.max(1, toNum(c.fortressGo))) || eventHuntsLeft(s) <= TRIP_HUNTS)) {
       return { area: 'fortress', why: `${hail} Hailstones for the shield (${health} HP)` };
@@ -452,6 +458,14 @@
     if (m.pecanFarm && partsShort(s).length) return { area: 'workshop', why: 'out of Pecan, farming it while the forges run' };
     return { area: 'grove', why: 'collecting Cinnamon' };
   }
+
+  // Winter Sky Raid: the fleet's health, live there, else remembered, else FLEET_MAX. 0 = Captain Crook is up.
+  function fleetHealth(s, m) {
+    if (s.area === 'sky' && s.fleet != null) return s.fleet;
+    return m.fleet != null ? m.fleet : FLEET_MAX;
+  }
+
+  const skyAllowed = (s, c) => c.skyRaid !== false && !!s.skyOk;
 
   function standardBait(s, c) {
     if (s.items[c.standard] > 0) return c.standard;
@@ -477,6 +491,7 @@
       return std || lastBait(s);
     }
     if (area === 'fortress' && (s.shield != null ? s.shield : m.shield) === 0) return std || lastBait(s);
+    if (area === 'sky' && fleetHealth(s, m) <= 0) return std || lastBait(s);
     if (glazed && c.glazedMode === 'all') return ITEM.glazed;
     if (pecanOk && (c.pecanWhere === 'all' || s.items.pecan > eventHuntsLeft(s))) return ITEM.pecan;
     return std || lastBait(s);
@@ -486,6 +501,7 @@
   function spiritWanted(s, c, area, bait) {
     if (!s.canSpirit) return false;
     if (area === 'fortress' && s.shield != null && s.shield <= 0) return !!c.spiritKing && above(s.items.spirit, c.spiritKeep) > 0;
+    if (area === 'sky') return s.fleet === 0 && !!c.spiritKing && above(s.items.spirit, c.spiritKeep) > 0;   // no damage bonus there
     if (area === 'fortress') return cannonPlan(s, c).length > 0 && spiritFree(s, c, 'fortress') > 0;
     if (area === 'workshop') return forgePlan(s).length >= 2 && spiritFree(s, c, 'workshop') > 0;
     if (area === 'grove') return (bait === ITEM.glazed || bait === ITEM.pecan) && spiritFree(s, c, 'grove') > 0;
@@ -582,7 +598,7 @@
   function outlook(s, m, c) {
     const lines = [];
     const b = spiritBudget(s, c);
-    const others = [c.spiritForges && 'forges', c.spiritHill && 'Hill', c.spiritKing && 'Frost King'].filter(Boolean).join(' / ');
+    const others = [c.spiritForges && 'forges', c.spiritHill && 'Hill', c.spiritKing && 'bosses'].filter(Boolean).join(' / ');
     if (!c.spiritCannons && !others) lines.push('Spirit: off, never used');
     else if (!b.held) lines.push(`Spirit: none above Keep (${s.items.spirit} held)`);
     else if (!c.spiritCannons) lines.push(`Spirit: ${b.held} held, for ${others}`);
@@ -596,6 +612,12 @@
     else {
       const go = Math.min(hailToBreak(health, s, c), Math.max(1, toNum(c.fortressGo)));
       lines.push(`Fortress: ${hail}/${go} Hailstones · shield ${health}/${SHIELD_MAX}`);
+    }
+    if (skyAllowed(s, c)) {
+      const fleet = fleetHealth(s, m);
+      const max = (s.area === 'sky' && s.fleetMax) || m.fleetMax || FLEET_MAX;
+      if (fleet <= 0) lines.push(`Sky Raid: Captain Crook is up${c.spiritKing ? ' · Spirit on for her' : ''}`);
+      else lines.push(`Sky Raid: ${s.items.globe}/${fleet} Cannonballs · fleet ${fleet}/${max}`);
     }
     const short = partsShort(s);
     if (!destAllowed(s, c.destination)) {
@@ -613,7 +635,6 @@
   function decide(s, ctx) {
     const c = ctx.cfg;
     const m = ctx.mem;
-    if (s.area === 'sky') return decision('Winter Sky Raid', 'not handled yet, golems only');
     if (c.autoGolems && !ctx.backedOff('golem')) {
       const g = golemAction(s, c);
       if (g) return decision(golemText(g, s), '', g);
