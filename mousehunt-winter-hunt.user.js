@@ -464,10 +464,11 @@
     if (sky && fleet <= 0) return { area: 'sky', why: 'Captain Crook is up' };
     // Stay while the Cannonballs sink it, or to finish a fleet already hit; a fresh fleet (after Crook) waits for enough.
     const fresh = s.area === 'sky' && s.fleetMax && fleet >= s.fleetMax;
-    if (sky && s.area === 'sky' && s.items.globe > 0 && (!fresh || s.items.globe >= fleet)) return { area: 'sky', why: `firing at the fleet (${fleet} HP)` };
+    const balls = globesToSink(fleet, s, c);
+    if (sky && s.area === 'sky' && s.items.globe > 0 && (!fresh || s.items.globe >= balls)) return { area: 'sky', why: `firing at the fleet (${fleet} HP)` };
     const hail = cannonOrder(s, c).length ? usableHail(s, c) : 0;   // no cannon ticked: no Fortress runs
     if (s.area === 'fortress' && hail > 0) return { area: 'fortress', why: `breaking the shield (${health} HP)` };
-    if (sky && s.items.globe >= fleet) return { area: 'sky', why: `${s.items.globe} Cannonballs for the fleet (${fleet} HP)` };
+    if (sky && s.items.globe >= balls) return { area: 'sky', why: `${s.items.globe} Cannonballs for the fleet (${fleet} HP)` };
     const need = hailToBreak(health, s, c);
     if (hail > 0 && (hail >= Math.min(need, Math.max(1, toNum(c.fortressGo))) || eventHuntsLeft(s) <= TRIP_HUNTS)) {
       return { area: 'fortress', why: `${hail} Hailstones for the shield (${health} HP)` };
@@ -489,6 +490,12 @@
   }
 
   const skyAllowed = (s, c) => c.skyRaid !== false && !!s.skyOk;
+
+  // Festive Spirit is +1 fleet damage per hunt at the Sky Raid (user, 2026-12-11), used there under Cannons (or Always).
+  const skySpirit = (s, c) => !!s.canSpirit && spiritBox(c, 'spiritCannons') && above(s.items.spirit, c.spiritKeep) > 0;
+
+  // Cannonballs that sink a fleet of this health: one per hunt, 2 damage with Spirit on.
+  const globesToSink = (fleet, s, c) => Math.ceil(fleet / (skySpirit(s, c) ? 2 : 1));
 
   function standardBait(s, c) {
     if (s.items[c.standard] > 0) return c.standard;
@@ -525,7 +532,8 @@
     if (!s.canSpirit || c.spiritUse === 'off') return false;
     if (c.spiritUse === 'always') return above(s.items.spirit, c.spiritKeep) > 0;
     if (area === 'fortress' && s.shield != null && s.shield <= 0) return spiritBox(c, 'spiritKing') && above(s.items.spirit, c.spiritKeep) > 0;
-    if (area === 'sky') return s.fleet === 0 && spiritBox(c, 'spiritKing') && above(s.items.spirit, c.spiritKeep) > 0;   // no damage bonus there
+    if (area === 'sky' && s.fleet === 0) return spiritBox(c, 'spiritKing') && above(s.items.spirit, c.spiritKeep) > 0;
+    if (area === 'sky') return s.items.globe > 0 && skySpirit(s, c);
     if (area === 'fortress') return cannonPlan(s, c).length > 0 && spiritFree(s, c, 'fortress') > 0;
     if (area === 'workshop') return forgePlan(s).length >= 2 && spiritFree(s, c, 'workshop') > 0;
     if (area === 'grove') return (bait === ITEM.glazed || bait === ITEM.pecan) && spiritFree(s, c, 'grove') > 0;
@@ -642,7 +650,7 @@
       const fleet = fleetHealth(s, m);
       const max = (s.area === 'sky' && s.fleetMax) || m.fleetMax || FLEET_MAX;
       if (fleet <= 0) lines.push(`Sky Raid: Captain Crook is up${c.spiritUse === 'always' || spiritBox(c, 'spiritKing') ? ' · Spirit on for her' : ''}`);
-      else lines.push(`Sky Raid: ${s.items.globe}/${fleet} Cannonballs · fleet ${fleet}/${max}`);
+      else lines.push(`Sky Raid: ${s.items.globe}/${globesToSink(fleet, s, c)} Cannonballs · fleet ${fleet}/${max}${skySpirit(s, c) ? ' · Spirit +1 damage' : ''}`);
     }
     const short = partsShort(s);
     if (!destAllowed(s, c.destination)) {
@@ -1053,7 +1061,7 @@
   ];
 
   const SPIRIT_USES = [
-    ['spiritCannons', 'Cannons', 'Recommended. +1 shield damage per hunt, up to 2 per Hailstone.&#10;Gets Spirit first.'],
+    ['spiritCannons', 'Cannons', 'Recommended. +1 damage per hunt: Fortress shield (up to 2 per Hailstone)&#10;and the Sky Raid fleet (half the Cannonballs). Gets Spirit first.'],
     ['spiritForges', 'Forges', 'Doubles forge progress (2+ forges on): ~3 Cinnamon saved per Spirit.&#10;Only Spirit the cannons will not need.'],
     ['spiritHill', 'Hill', 'Doubles the Cinnamon (not parts) from Pecan and Glazed on the Hill.&#10;Forges get 2 to 3 times more from each Spirit.'],
     ['spiritKing', 'Bosses', 'On while the Frost King or Captain Crook is up:&#10;doubles the festive loot of that catch.'],
