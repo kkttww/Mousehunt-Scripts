@@ -122,7 +122,6 @@
     fireSnow: false,
     fireCharm: false,
     fortressGo: 10,
-    skyRaid: true,             // Winter Sky Raid trips: Frost Globe Cannonballs at the fleet, then Captain Crook
     cinnamonGo: 18,
     bellMode: 'never',         // 'never' | 'end' (bring golems home at the end) | 'spare' (above the reserve)
     bellKeep: 75,
@@ -169,6 +168,7 @@
   }
   if ('spiritGlazed' in cfg) { cfg.spiritHill = cfg.spiritGlazed; delete cfg.spiritGlazed; }   // test builds: Glazed became Hill (any event cheese)
   delete cfg.showLog;
+  delete cfg.skyRaid;   // test builds: the Sky Raid is part of the rotation like every area, no opt-out
   delete cfg.snowKeep;   // test builds: Snow goes into parts, its only automated use
   try { localStorage.removeItem('mhWinterHunt.log.v1'); } catch (e) { /* storage unavailable */ }
   delete cfg.pecanHigh;   // test builds: Pecan away from the Hill only when it cannot all be used there
@@ -459,7 +459,7 @@
   function pickArea(s, m, c) {
     const health = s.area === 'fortress' && s.shield != null ? s.shield : (m.shield != null ? m.shield : SHIELD_MAX);
     if (health <= 0) return { area: 'fortress', why: 'Frost King is up' };
-    const sky = skyAllowed(s, c);
+    const sky = skyAllowed(s);
     const fleet = fleetHealth(s, m);
     if (sky && fleet <= 0) return { area: 'sky', why: 'Captain Crook is up' };
     // Stay while the Cannonballs sink it, or to finish a fleet already hit; a fresh fleet (after Crook) waits for enough.
@@ -489,7 +489,7 @@
     return m.fleet != null ? m.fleet : FLEET_MAX;
   }
 
-  const skyAllowed = (s, c) => c.skyRaid !== false && !!s.skyOk;
+  const skyAllowed = (s) => !!s.skyOk;   // unlocked (25 golems)
 
   // Festive Spirit is +1 fleet damage per hunt at the Sky Raid (user, 2026-12-11), used there under Cannons (or Always).
   const skySpirit = (s, c) => !!s.canSpirit && spiritBox(c, 'spiritCannons') && above(s.items.spirit, c.spiritKeep) > 0;
@@ -646,7 +646,7 @@
       const go = Math.min(hailToBreak(health, s, c), Math.max(1, toNum(c.fortressGo)));
       lines.push(`Fortress: ${hail}/${go} Hailstones · shield ${health}/${SHIELD_MAX}`);
     }
-    if (skyAllowed(s, c)) {
+    if (skyAllowed(s)) {
       const fleet = fleetHealth(s, m);
       const max = (s.area === 'sky' && s.fleetMax) || m.fleetMax || FLEET_MAX;
       if (fleet <= 0) lines.push(`Sky Raid: Captain Crook is up${c.spiritUse === 'always' || spiritBox(c, 'spiritKing') ? ' · Spirit on for her' : ''}`);
@@ -1111,7 +1111,6 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
     <div class="mhwh-sub">Travel</div>
     <div class="mhwh-line" data-tip="Goes to forge at this much Cinnamon, while parts for 3 golems are short.&#10;Out of Pecan: goes anyway."><span class="mhwh-lbl">Workshop at</span><input type="number" min="0" step="1" data-c="cinnamonGo"><span class="mhwh-mini">Cinnamon</span></div>
     <div class="mhwh-line" data-tip="Goes to fire the cannons at this many Hailstones.&#10;Only sets how often: the shield keeps its damage."><span class="mhwh-lbl">Fortress at</span><input type="number" min="0" step="1" data-c="fortressGo"><span class="mhwh-mini">Hailstones</span></div>
-    <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="Goes to fire Frost Globe Cannonballs once they can sink the fleet.&#10;Stays until Captain Crook is caught."><span class="mhwh-lbl" style="width:auto">Sky Raid</span><input type="checkbox" data-c="skyRaid"></label></div>
     <div class="mhwh-sub">Cannons</div>
     <div class="mhwh-line" data-tip="The drops you want: each Hailstone adds one of its cannon's item.&#10;How many fire at once is worked out (below)."><span class="mhwh-lbl">Fire</span><label class="mhwh-chk"><input type="checkbox" data-c="fireSnow">Snow</label><label class="mhwh-chk"><input type="checkbox" data-c="fireCinnamon">Cinnamon</label><label class="mhwh-chk"><input type="checkbox" data-c="fireCharm">Charm</label></div>
     <div class="mhwh-hint" data-f="cannonHint"></div>
