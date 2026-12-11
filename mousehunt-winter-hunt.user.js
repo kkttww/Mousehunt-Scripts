@@ -1061,7 +1061,7 @@
   ];
 
   const SPIRIT_USES = [
-    ['spiritCannons', 'Cannons', 'Recommended. +1 damage per hunt: Fortress shield (up to 2 per Hailstone)&#10;and the Sky Raid fleet (half the Cannonballs). Gets Spirit first.'],
+    ['spiritCannons', 'Damage', 'Recommended. +1 damage per hunt to the Fortress shield&#10;and the Sky Raid fleet. Gets Spirit first.'],
     ['spiritForges', 'Forges', 'Doubles forge progress (2+ forges on): ~3 Cinnamon saved per Spirit.&#10;Only Spirit the cannons will not need.'],
     ['spiritHill', 'Hill', 'Doubles the Cinnamon (not parts) from Pecan and Glazed on the Hill.&#10;Forges get 2 to 3 times more from each Spirit.'],
     ['spiritKing', 'Bosses', 'On while the Frost King or Captain Crook is up:&#10;doubles the festive loot of that catch.'],
@@ -1346,7 +1346,7 @@ The rest goes to the other ticks.`;
     const each = Number(dmg.toFixed(2));
     if (k.kind === 'none') {
       return spiritBox(cfg, 'spiritCannons') ? `${names} · 1 damage per Hailstone (no Spirit above Keep)`
-        : `${names} · 1 damage per Hailstone · Recommended: tick Spirit Cannons for up to 2`;
+        : `${names} · 1 damage per Hailstone · Recommended: tick Spirit Damage for up to 2`;
     }
     const tail = k.kind === 'one' || k.kind === 'each' ? ', the most' : ' (2 with one Spirit per Hailstone)';
     return `${names} + Spirit · ${each} damage per Hailstone${tail}`;
