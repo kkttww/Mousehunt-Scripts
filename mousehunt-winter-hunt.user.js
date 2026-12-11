@@ -2,7 +2,7 @@
 // @name         MouseHunt Winter Hunt Autopilot (Kane)
 // @namespace    https://greasyfork.org/en/users/979741
 // @version      1.0.0
-// @description  Plays the Great Winter Hunt for you: travels between Cinnamon Hill, the Golem Workshop and the Ice Fortress, picks the bait, runs forges and cannons, uses Festive Spirit where it pays most, and builds, sends, upgrades and claims your Snow Golems. Starts paused so you can check its plan first. Pairs with MouseHunt Auto Horn & KR Solver (Kane).
+// @description  Plays the Great Winter Hunt for you: travels between Cinnamon Hill, the Golem Workshop, the Ice Fortress and the Winter Sky Raid, picks the bait, runs forges and cannons, uses Festive Spirit where it pays most, and builds, sends, upgrades and claims your Snow Golems. Starts paused so you can check its plan first. Pairs with MouseHunt Auto Horn & KR Solver (Kane).
 // @author       Kane
 // @license      MIT
 // @match        https://www.mousehuntgame.com/*
@@ -115,12 +115,13 @@
     spiritCannons: true,       // Festive Spirit uses; cannons always get first claim
     spiritForges: false,       // Workshop with 2+ forges, only Spirit the cannons cannot use
     spiritHill: false,         // Cinnamon Hill on Pecan or Glazed, same
-    spiritKing: false,         // while the Frost King is up
+    spiritKing: true,          // while the Frost King or Captain Crook is up (user, 2026-12-11: on by default)
     spiritKeep: 20,
     fireCinnamon: true,        // cannons allowed to fire (each Hailstone adds one drop of that cannon's item)
     fireSnow: false,
     fireCharm: false,
     fortressGo: 10,
+    skyRaid: true,             // Winter Sky Raid trips: Frost Globe Cannonballs at the fleet, then Captain Crook
     cinnamonGo: 18,
     bellMode: 'never',         // 'never' | 'end' (bring golems home at the end) | 'spare' (above the reserve)
     bellKeep: 75,
@@ -175,7 +176,7 @@
   // Last-seen state of the other areas (the quest object only carries the current one), Pecan farming flag.
   const memKV = jsonStore(MEM_KEY);
   // spiritEach: null = not measured yet, true = Spirit adds +1 per firing cannon, false = +1 per hunt.
-  const mem = Object.assign({ shield: null, forges: null, pecanFarm: false, fkEscapes: 0, fkSeen: false, spiritEach: null, fire: null }, memKV.load());
+  const mem = Object.assign({ shield: null, forges: null, pecanFarm: false, fkEscapes: 0, fkSeen: false, spiritEach: null, fire: null, fleet: null, fleetMax: null }, memKV.load());
   const saveMem = () => memKV.save(mem);
 
   function toNum(v) {
@@ -273,6 +274,9 @@
       cannons: null,
       spiritEach: mem.spiritEach,
       puzzle: !!u.has_puzzle,
+      skyOk: !!q.can_travel_winter_sky_raid,
+      fleet: null,
+      fleetMax: null,
     };
     if (area === 'workshop' && q.workshop) {
       s.forges = {};
@@ -280,6 +284,10 @@
         const f = q.workshop[p] || {};
         s.forges[p] = { on: !!f.is_active, progress: toNum(f.progress) };
       }
+    }
+    if (area === 'sky' && q.airship) {
+      s.fleet = q.airship.is_destroyed ? 0 : toNum(q.airship.health);
+      s.fleetMax = toNum(q.airship.max) || null;
     }
     if (area === 'fortress' && q.shield) {
       s.shield = q.shield.is_broken ? 0 : toNum(q.shield.health);
@@ -865,6 +873,12 @@
       mem.shield = s.shield;
     } else mem.fire = null;
     if (s.area === 'workshop' && s.forges) mem.forges = s.forges;
+    if (s.area === 'sky' && s.fleet != null) {
+      if (mem.fleet === 0 && s.fleet > 0) log('✔ Captain Crook caught, fleet back up');
+      if (mem.fleet !== 0 && s.fleet === 0) log('Fleet sunk: Captain Crook is up');
+      mem.fleet = s.fleet;
+      if (s.fleetMax) mem.fleetMax = s.fleetMax;
+    }
     // Out of Pecan: farm with standard cheese until pecanMin is back.
     if (!mem.pecanFarm && s.items.pecan <= 0) { mem.pecanFarm = true; log('Out of Pecan: farming it with standard cheese'); }
     if (mem.pecanFarm && s.items.pecan >= Math.max(1, toNum(cfg.pecanMin))) { mem.pecanFarm = false; log(`✔ ${s.items.pecan} Pecan again`); }
@@ -1025,11 +1039,11 @@
     ['spiritCannons', 'Cannons', 'Recommended. +1 shield damage per hunt, up to 2 per Hailstone.&#10;Gets Spirit first.'],
     ['spiritForges', 'Forges', 'Doubles forge progress (2+ forges on): ~3 Cinnamon saved per Spirit.&#10;Only Spirit the cannons will not need.'],
     ['spiritHill', 'Hill', 'Doubles the Cinnamon (not parts) from Pecan and Glazed on the Hill.&#10;Forges get 2 to 3 times more from each Spirit.'],
-    ['spiritKing', 'King', 'On for the Frost King hunts.'],
+    ['spiritKing', 'Bosses', 'On for the Frost King and Captain Crook hunts.'],
   ];
 
   const TOGGLES = [
-    ['autoTravel', 'Travel', 'Moves between Cinnamon Hill, the Workshop and the Fortress by what you hold.'],
+    ['autoTravel', 'Travel', 'Moves between Cinnamon Hill, the Workshop, the Fortress and the Sky Raid by what you hold.'],
     ['autoGolems', 'Golems', 'Claims, upgrades, builds and sends golems; claims the reward track.'],
     ['autoMachines', 'Machines', 'Switches forges, cannons and Festive Spirit.'],
     ['autoBait', 'Bait', 'Arms the bait in the order under Settings, Bait.'],
@@ -1072,6 +1086,7 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
     <div class="mhwh-sub">Travel</div>
     <div class="mhwh-line" data-tip="Goes to forge at this much Cinnamon, while parts for 3 golems are short.&#10;Out of Pecan: goes anyway."><span class="mhwh-lbl">Workshop at</span><input type="number" min="0" step="1" data-c="cinnamonGo"><span class="mhwh-mini">Cinnamon</span></div>
     <div class="mhwh-line" data-tip="Goes to fire the cannons at this many Hailstones.&#10;Only sets how often: the shield keeps its damage."><span class="mhwh-lbl">Fortress at</span><input type="number" min="0" step="1" data-c="fortressGo"><span class="mhwh-mini">Hailstones</span></div>
+    <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="Goes to fire Frost Globe Cannonballs once they can sink the fleet.&#10;Stays until Captain Crook is caught."><span class="mhwh-lbl" style="width:auto">Sky Raid</span><input type="checkbox" data-c="skyRaid"></label></div>
     <div class="mhwh-sub">Cannons</div>
     <div class="mhwh-line" data-tip="The drops you want: each Hailstone adds one of its cannon's item.&#10;How many fire at once is worked out (below)."><span class="mhwh-lbl">Fire</span><label class="mhwh-chk"><input type="checkbox" data-c="fireSnow">Snow</label><label class="mhwh-chk"><input type="checkbox" data-c="fireCinnamon">Cinnamon</label><label class="mhwh-chk"><input type="checkbox" data-c="fireCharm">Charm</label></div>
     <div class="mhwh-hint" data-f="cannonHint"></div>
@@ -1268,6 +1283,8 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
     const shield = s.shield != null ? s.shield : mem.shield;
     const lines = s.golems.map((g) => `Golem ${g.slot + 1} · L${g.level} · ${g.canClaim ? 'back, ready to claim' : g.out ? `${g.where}, ${g.huntsLeft} hunts left` : 'home'}`);
     lines.push(`Shield ${shield == null ? '?' : shield}/${SHIELD_MAX}${mem.fkEscapes ? ` · Frost King escapes ${mem.fkEscapes}` : ''} · Track ${toNum(s.track.progress)} golems`);
+    const fleet = s.fleet != null ? s.fleet : mem.fleet;
+    if (s.skyOk && fleet != null) lines.push(`Fleet ${fleet}/${s.fleetMax || mem.fleetMax || FLEET_MAX}${fleet === 0 ? ' · Captain Crook is up' : ''}`);
     panel.querySelector('[data-f="golems"]').textContent = lines.join('\n');
     panel.querySelector('[data-f="golems"]').style.whiteSpace = 'pre-line';
     panel.querySelector('[data-f="cannonHint"]').textContent = cannonHint(s);
