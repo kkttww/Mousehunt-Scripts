@@ -112,7 +112,8 @@
     snowParts: false,          // Animated Snow into the parts a free slot is missing
     glazedKeep: 0,
     pecanMin: 20,              // out of Pecan: standard cheese until this many, then Pecan again
-    spiritCannons: true,       // Festive Spirit uses; cannons always get first claim
+    spiritUse: 'smart',        // Festive Spirit: 'smart' (the boxes below) | 'always' (every hunt above Keep) | 'off'
+    spiritCannons: true,       // Festive Spirit uses (Smart); cannons always get first claim
     spiritForges: false,       // Workshop with 2+ forges, only Spirit the cannons cannot use
     spiritHill: false,         // Cinnamon Hill on Pecan or Glazed, same
     spiritKing: true,          // while the Frost King or Captain Crook is up (user, 2026-12-11: on by default)
@@ -154,7 +155,11 @@
   });
 
   const cfgKV = jsonStore(STORE_KEY);
-  const cfg = Object.assign({}, DEFAULTS, cfgKV.load());
+  const cfgStored = cfgKV.load();
+  const cfg = Object.assign({}, DEFAULTS, cfgStored);
+  // Before the Use dropdown, no box ticked meant never: keep that as Off.
+  if (!('spiritUse' in cfgStored) && ['spiritCannons', 'spiritForges', 'spiritHill', 'spiritKing'].some((k) => k in cfgStored)
+    && !['spiritCannons', 'spiritForges', 'spiritHill', 'spiritKing'].some((k) => cfg[k])) cfg.spiritUse = 'off';
   if ('useSpirit' in cfg) { if (cfg.useSpirit && !cfg.spiritMode) cfg.spiritMode = 'cannons'; delete cfg.useSpirit; }   // test builds
   if ('spiritMode' in cfg) {   // test builds: Off / Cannons only / Smart became one box per use
     const m = cfg.spiritMode;
@@ -363,20 +368,28 @@
   // So the cannons get it first; Smart gives the Workshop and Glazed only what the event's Hailstones cannot use.
   //   held: above Keep. hail: Hailstones still to come. plenty: enough for 1 Spirit per Hailstone (1-cannon
   //   firing, 2 damage each); short: more cannons fire so every Spirit is still lit on some hunt (cannonCount).
+  // A Spirit use box as the Use dropdown sees it: Smart = the box, Always = cannons only (for cannon planning), Off = none.
+  function spiritBox(c, key) {
+    const use = c.spiritUse || 'smart';
+    if (use === 'off') return false;
+    if (use === 'always') return key === 'spiritCannons';
+    return !!c[key];
+  }
+
   function spiritBudget(s, c) {
-    const any = c.spiritCannons || c.spiritForges || c.spiritHill || c.spiritKing;
+    const any = ['spiritCannons', 'spiritForges', 'spiritHill', 'spiritKing'].some((k) => spiritBox(c, k));
     const held = any ? above(s.items.spirit, c.spiritKeep) : 0;
     const hail = hailOutlook(s, c);
     const guns = Math.max(1, CANNONS.filter((k) => c[FIRE_KEY[k]]).length);
-    const forCannons = !c.spiritCannons ? 0 : (s.spiritEach ? Math.ceil(hail / guns) : hail);
+    const forCannons = !spiritBox(c, 'spiritCannons') ? 0 : (s.spiritEach ? Math.ceil(hail / guns) : hail);
     return { held, hail, forCannons, plenty: held >= hail, spare: Math.max(0, held - forCannons) };
   }
 
   function spiritFree(s, c, area) {
     const b = spiritBudget(s, c);
-    if (area === 'fortress') return c.spiritCannons ? b.held : 0;
-    if (area === 'workshop') return c.spiritForges ? b.spare : 0;
-    return c.spiritHill ? b.spare : 0;
+    if (area === 'fortress') return spiritBox(c, 'spiritCannons') ? b.held : 0;
+    if (area === 'workshop') return spiritBox(c, 'spiritForges') ? b.spare : 0;
+    return spiritBox(c, 'spiritHill') ? b.spare : 0;
   }
 
   // Parts short of PLAN_GOLEMS golems (one per slot), the slowest to forge first.
@@ -420,7 +433,7 @@
   function cannonCount(s, c) {
     const ticked = cannonOrder(s, c).length;
     const b = spiritBudget(s, c);
-    const sp = c.spiritCannons ? b.held : 0;
+    const sp = spiritBox(c, 'spiritCannons') ? b.held : 0;
     if (!ticked || sp <= 0) return { n: ticked, kind: 'none', sp, hail: b.hail };
     if (s.spiritEach) return { n: ticked, kind: 'each', sp, hail: b.hail };
     const n = Math.min(ticked, Math.max(1, Math.ceil(b.hail / sp)));
@@ -509,9 +522,10 @@
 
   // Festive Spirit: Fortress while firing > Workshop with 2+ forges / Cinnamon Hill on Pecan or Glazed. Never otherwise.
   function spiritWanted(s, c, area, bait) {
-    if (!s.canSpirit) return false;
-    if (area === 'fortress' && s.shield != null && s.shield <= 0) return !!c.spiritKing && above(s.items.spirit, c.spiritKeep) > 0;
-    if (area === 'sky') return s.fleet === 0 && !!c.spiritKing && above(s.items.spirit, c.spiritKeep) > 0;   // no damage bonus there
+    if (!s.canSpirit || c.spiritUse === 'off') return false;
+    if (c.spiritUse === 'always') return above(s.items.spirit, c.spiritKeep) > 0;
+    if (area === 'fortress' && s.shield != null && s.shield <= 0) return spiritBox(c, 'spiritKing') && above(s.items.spirit, c.spiritKeep) > 0;
+    if (area === 'sky') return s.fleet === 0 && spiritBox(c, 'spiritKing') && above(s.items.spirit, c.spiritKeep) > 0;   // no damage bonus there
     if (area === 'fortress') return cannonPlan(s, c).length > 0 && spiritFree(s, c, 'fortress') > 0;
     if (area === 'workshop') return forgePlan(s).length >= 2 && spiritFree(s, c, 'workshop') > 0;
     if (area === 'grove') return (bait === ITEM.glazed || bait === ITEM.pecan) && spiritFree(s, c, 'grove') > 0;
@@ -608,17 +622,18 @@
   function outlook(s, m, c) {
     const lines = [];
     const b = spiritBudget(s, c);
-    const others = [c.spiritForges && 'forges', c.spiritHill && 'Hill', c.spiritKing && 'bosses'].filter(Boolean).join(' / ');
-    if (!c.spiritCannons && !others) lines.push('Spirit: off, never used');
+    const others = [spiritBox(c, 'spiritForges') && 'forges', spiritBox(c, 'spiritHill') && 'Hill', spiritBox(c, 'spiritKing') && 'bosses'].filter(Boolean).join(' / ');
+    if (c.spiritUse === 'always') lines.push(`Spirit: ${b.held} held · on every hunt`);
+    else if (!spiritBox(c, 'spiritCannons') && !others) lines.push('Spirit: off, never used');
     else if (!b.held) lines.push(`Spirit: none above Keep (${s.items.spirit} held)`);
-    else if (!c.spiritCannons) lines.push(`Spirit: ${b.held} held, for ${others}`);
+    else if (!spiritBox(c, 'spiritCannons')) lines.push(`Spirit: ${b.held} held, for ${others}`);
     else if (!others) lines.push(`Spirit: ${b.held} held, for cannons`);
     else lines.push(`Spirit: ${b.held} held · ${b.spare ? `${b.forCannons} for cannons, ${b.spare} for ${others}` : 'all for cannons'}`);
 
     const health = s.area === 'fortress' && s.shield != null ? s.shield : (m.shield != null ? m.shield : SHIELD_MAX);
     const hail = usableHail(s, c);
     if (!cannonOrder(s, c).length) lines.push('Fortress: no cannon ticked');
-    else if (health <= 0) lines.push(`Fortress: Frost King is up${c.spiritKing ? ' · Spirit on for him' : ''}`);
+    else if (health <= 0) lines.push(`Fortress: Frost King is up${c.spiritUse === 'always' || spiritBox(c, 'spiritKing') ? ' · Spirit on for him' : ''}`);
     else {
       const go = Math.min(hailToBreak(health, s, c), Math.max(1, toNum(c.fortressGo)));
       lines.push(`Fortress: ${hail}/${go} Hailstones · shield ${health}/${SHIELD_MAX}`);
@@ -626,7 +641,7 @@
     if (skyAllowed(s, c)) {
       const fleet = fleetHealth(s, m);
       const max = (s.area === 'sky' && s.fleetMax) || m.fleetMax || FLEET_MAX;
-      if (fleet <= 0) lines.push(`Sky Raid: Captain Crook is up${c.spiritKing ? ' · Spirit on for her' : ''}`);
+      if (fleet <= 0) lines.push(`Sky Raid: Captain Crook is up${c.spiritUse === 'always' || spiritBox(c, 'spiritKing') ? ' · Spirit on for her' : ''}`);
       else lines.push(`Sky Raid: ${s.items.globe}/${fleet} Cannonballs · fleet ${fleet}/${max}`);
     }
     const short = partsShort(s);
@@ -1063,8 +1078,8 @@
     <div class="mhwh-checks">
 ${TOGGLES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${tip}"><input type="checkbox" data-c="${k}">${t}</label>`).join('\n')}
     </div>
-    <div class="mhwh-sub"><span>Festive Spirit</span><span class="mhwh-mini" data-tip="Never used below this.">Keep <input type="number" min="0" step="1" data-c="spiritKeep"></span></div>
-    <div class="mhwh-checks">
+    <div class="mhwh-sub"><span>Festive Spirit</span><span class="mhwh-mini"><select data-c="spiritUse" data-tip="Smart: only where it pays most (boxes below).&#10;Always: every hunt, everywhere, above Keep (1 Spirit per hunt).&#10;Off: never used."><option value="smart">Smart</option><option value="always">Always</option><option value="off">Off</option></select> <span class="mhwh-mini" data-tip="Never used below this.">Keep <input type="number" min="0" step="1" data-c="spiritKeep"></span></span></div>
+    <div class="mhwh-checks" data-f="spiritBoxes">
 ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${tip}"><input type="checkbox" data-c="${k}">${t}</label>`).join('\n')}
     </div>
     <div class="mhwh-hint" data-f="spiritHint"></div>
@@ -1295,7 +1310,9 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
     const sh = panel.querySelector('[data-f="spiritHint"]');
     sh.textContent = plan[0].replace(/^Spirit: /, '');
     const ahead = Math.round(spiritBudget(s, cfg).hail);
-    sh.dataset.tip = `Cannons keep ~1 Spirit per Hailstone still to come: ~${ahead}.
+    panel.querySelector('[data-f="spiritBoxes"]').style.display = (cfg.spiritUse || 'smart') === 'smart' ? '' : 'none';
+    if ((cfg.spiritUse || 'smart') !== 'smart') delete sh.dataset.tip;
+    else sh.dataset.tip = `Cannons keep ~1 Spirit per Hailstone still to come: ~${ahead}.
 The rest goes to the other ticks.`;
     panel.querySelector('[data-f="plan"]').textContent = plan.slice(1).join('\n');
   }
@@ -1320,7 +1337,7 @@ The rest goes to the other ticks.`;
     const dmg = damagePerHail(plan.length, k.kind !== 'none', mem.spiritEach);
     const each = Number(dmg.toFixed(2));
     if (k.kind === 'none') {
-      return cfg.spiritCannons ? `${names} · 1 damage per Hailstone (no Spirit above Keep)`
+      return spiritBox(cfg, 'spiritCannons') ? `${names} · 1 damage per Hailstone (no Spirit above Keep)`
         : `${names} · 1 damage per Hailstone · Recommended: tick Spirit Cannons for up to 2`;
     }
     const tail = k.kind === 'one' || k.kind === 'each' ? ', the most' : ' (2 with one Spirit per Hailstone)';
