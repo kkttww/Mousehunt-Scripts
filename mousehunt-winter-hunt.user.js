@@ -1062,7 +1062,7 @@
 
   const SPIRIT_USES = [   // by location: Hill, Workshop, Fortress / Sky Raid, then their bosses
     ['spiritHill', 'Hill', 'Doubles the Cinnamon (not parts) from Pecan and Glazed on the Hill.&#10;Forges get 2 to 3 times more from each Spirit.'],
-    ['spiritForges', 'Forges', 'Doubles forge progress (2+ forges on): ~3 Cinnamon saved per Spirit.&#10;Only Spirit the cannons will not need.'],
+    ['spiritForges', 'Forges', 'Doubles forge progress (2+ forges on): ~3 Cinnamon saved per Spirit.&#10;Only Spirit that Damage will not need.'],
     ['spiritCannons', 'Damage', '+1 damage per hunt to the Fortress shield and the Sky Raid fleet.&#10;Recommended. Forges and Hill only get Spirit this will not need.'],
     ['spiritKing', 'Bosses', 'On while the Frost King or Captain Crook is up:&#10;doubles the festive loot of that catch.'],
   ];
