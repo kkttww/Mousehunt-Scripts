@@ -449,7 +449,9 @@
     const sky = skyAllowed(s, c);
     const fleet = fleetHealth(s, m);
     if (sky && fleet <= 0) return { area: 'sky', why: 'Captain Crook is up' };
-    if (sky && s.area === 'sky' && s.items.globe > 0) return { area: 'sky', why: `firing at the fleet (${fleet} HP)` };
+    // Stay while the Cannonballs sink it, or to finish a fleet already hit; a fresh fleet (after Crook) waits for enough.
+    const fresh = s.area === 'sky' && s.fleetMax && fleet >= s.fleetMax;
+    if (sky && s.area === 'sky' && s.items.globe > 0 && (!fresh || s.items.globe >= fleet)) return { area: 'sky', why: `firing at the fleet (${fleet} HP)` };
     const hail = cannonOrder(s, c).length ? usableHail(s, c) : 0;   // no cannon ticked: no Fortress runs
     if (s.area === 'fortress' && hail > 0) return { area: 'fortress', why: `breaking the shield (${health} HP)` };
     if (sky && s.items.globe >= fleet) return { area: 'sky', why: `${s.items.globe} Cannonballs for the fleet (${fleet} HP)` };
