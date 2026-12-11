@@ -1041,7 +1041,7 @@
     ['spiritCannons', 'Cannons', 'Recommended. +1 shield damage per hunt, up to 2 per Hailstone.&#10;Gets Spirit first.'],
     ['spiritForges', 'Forges', 'Doubles forge progress (2+ forges on): ~3 Cinnamon saved per Spirit.&#10;Only Spirit the cannons will not need.'],
     ['spiritHill', 'Hill', 'Doubles the Cinnamon (not parts) from Pecan and Glazed on the Hill.&#10;Forges get 2 to 3 times more from each Spirit.'],
-    ['spiritKing', 'Bosses', 'On for the Frost King and Captain Crook hunts.'],
+    ['spiritKing', 'Bosses', 'On while the Frost King or Captain Crook is up:&#10;doubles the festive loot of that catch.'],
   ];
 
   const TOGGLES = [
