@@ -46,7 +46,8 @@
   const FLEET_MAX = 10;              // Winter Sky Raid fleet health before the first visit (seen 10 / 10)
   const TRIP_HUNTS = 25;             // a golem's trip
   const HUNTS_PER_HOUR = 4;          // horn every 15 minutes
-  const PLAN_GOLEMS = 3;             // forges work toward the parts for this many golems (one per slot)
+  const BELL_SNOW = 5;               // Animated Snow per crafted Jingle Bell
+  const BELL_CIN = 6;                // Cinnamon per bell: a forged part smashed into Snow (limb 6 -> 5 Snow)
   const RECIPE = { head: 1, torso: 1, limb: 4 };
   const FORGE_STEPS = { head: 12, torso: 12, limb: 6 };   // progress per part
   const SNOW_COST = { head: 20, torso: 20, limb: 10 };    // crafting a part from Animated Snow
@@ -392,28 +393,55 @@
     return spiritBox(c, 'spiritHill') ? b.spare : 0;
   }
 
-  // Parts short of PLAN_GOLEMS golems (one per slot), the slowest to forge first.
-  function partsShort(s) {
+  // Extra golem trips the spare Jingle Bells and Cinnamon pay for, together (recomputed every tick from what is held).
+  // A trip = a set of parts + 25 bells (instant return frees the slot). reserve = 25 bells per slot, kept to bring
+  // every golem home at the end. x = the most trips with Cinnamon for the parts of slots + x golems plus, for bells
+  // the spare bells and Snow do not cover, 6 Cinnamon each (forge a part, smash it, craft the bell).
+  //   partsGolems: the forges' target; cinToBells: Cinnamon planned into bells at x; bellsShort: the next trip lacks
+  //   bells; cin: Cinnamon spent at x.
+  function tripBudget(s, c) {
+    const base = s.golems.length;
+    const reserve = TRIP_HUNTS * base;
+    const spare = Math.max(0, toNum(s.items.bell) - reserve);
+    const snowBells = Math.floor(toNum(s.items.snow) / BELL_SNOW);
+    const partsCin = (n) => ['head', 'torso', 'limb'].reduce((sum, p) => sum + Math.max(0, RECIPE[p] * n - toNum(s.items[p])) * FORGE_STEPS[p], 0);
+    const bellCin = (x) => BELL_CIN * Math.max(0, TRIP_HUNTS * x - spare - snowBells);
+    const cinHeld = toNum(s.items.cinnamon);
+    let x = 0;
+    if (!c || c.autoGolems !== false) {
+      while (x < 100 && partsCin(base + x + 1) + bellCin(x + 1) <= cinHeld) x++;
+    } else {
+      return { x: 0, reserve, spare, partsGolems: base, cinToBells: 0, bellsShort: false, cin: 0 };
+    }
+    return { x, reserve, spare, partsGolems: base + x, cinToBells: bellCin(x), bellsShort: bellCin(x + 1) > 0, cin: partsCin(base + x) + bellCin(x) };
+  }
+
+  // Parts short of the trip budget's golems (one per slot plus the extra trips), the slowest to forge first.
+  function partsShort(s, c) {
+    const golems = tripBudget(s, c).partsGolems;
     const short = [];
     for (const p of ['head', 'torso', 'limb']) {
-      const need = RECIPE[p] * PLAN_GOLEMS - s.items[p];
+      const need = RECIPE[p] * golems - s.items[p];
       if (need > 0) short.push({ part: p, hunts: need * FORGE_STEPS[p] });
     }
     return short.sort((a, b) => b.hunts - a.hunts).map((x) => x.part);
   }
 
-  // Forges that should run: the parts short, no more than Cinnamon allows.
-  function forgePlan(s) {
-    return partsShort(s).slice(0, Math.max(0, Math.floor(s.items.cinnamon)));
+  // Forges that should run: the parts short, plus the limb forge while Cinnamon is planned into bells, no more than
+  // Cinnamon allows.
+  function forgePlan(s, c) {
+    const plan = partsShort(s, c);
+    if (tripBudget(s, c).cinToBells > 0 && !plan.includes('limb')) plan.unshift('limb');
+    return plan.slice(0, Math.max(0, Math.floor(s.items.cinnamon)));
   }
 
   // Ticked cannons, the one whose drop helps most first: Animated Snow while a free slot waits on parts it can
   // craft, Cinnamon while forges have parts to make (and Cinnamon is not piled up), then the rest.
   function cannonOrder(s, c) {
-    const short = partsShort(s).length > 0;
+    const short = partsShort(s, c).length > 0;
     const waiting = s.golems.some((g) => !g.out && !g.canClaim) && !hasParts(s.items);
     const cinLow = s.items.cinnamon < 2 * Math.max(1, toNum(c.cinnamonGo));
-    const score = { snow: waiting ? 3 : (short ? 1 : 0), cinnamon: short && cinLow ? 2 : 0, charm: 0 };
+    const score = { snow: waiting ? 3 : (!short && tripBudget(s, c).bellsShort ? 2.5 : (short ? 1 : 0)), cinnamon: short && cinLow ? 2 : 0, charm: 0 };
     return CANNONS.filter((k) => c[FIRE_KEY[k]]).sort((a, b) => score[b] - score[a] || CANNONS.indexOf(a) - CANNONS.indexOf(b));
   }
 
@@ -473,13 +501,13 @@
     if (hail > 0 && (hail >= Math.min(need, Math.max(1, toNum(c.fortressGo))) || eventHuntsLeft(s) <= TRIP_HUNTS)) {
       return { area: 'fortress', why: `${hail} Hailstones for the shield (${health} HP)` };
     }
-    const forges = forgePlan(s);
+    const forges = forgePlan(s, c);
     if (forges.length && (s.items.cinnamon >= Math.max(1, toNum(c.cinnamonGo)) || (s.area === 'workshop' && s.items.cinnamon >= 1))) {
       return { area: 'workshop', why: `forging ${forges.join(', ')}` };
     }
     // Out of Pecan: standard cheese drops ~1.3 Cinnamon per catch at the Workshop, ~0.35 on the Hill (MHCT), and
     // the forges burn it as it comes.
-    if (m.pecanFarm && partsShort(s).length) return { area: 'workshop', why: 'out of Pecan, farming it while the forges run' };
+    if (m.pecanFarm && partsShort(s, c).length) return { area: 'workshop', why: 'out of Pecan, farming it while the forges run' };
     return { area: 'grove', why: 'collecting Cinnamon' };
   }
 
@@ -535,7 +563,7 @@
     if (area === 'sky' && s.fleet === 0) return spiritBox(c, 'spiritKing') && above(s.items.spirit, c.spiritKeep) > 0;
     if (area === 'sky') return s.items.globe > 0 && skySpirit(s, c);
     if (area === 'fortress') return cannonPlan(s, c).length > 0 && spiritFree(s, c, 'fortress') > 0;
-    if (area === 'workshop') return forgePlan(s).length >= 2 && spiritFree(s, c, 'workshop') > 0;
+    if (area === 'workshop') return forgePlan(s, c).length >= 2 && spiritFree(s, c, 'workshop') > 0;
     if (area === 'grove') return (bait === ITEM.glazed || bait === ITEM.pecan) && spiritFree(s, c, 'grove') > 0;
     return false;
   }
@@ -612,7 +640,7 @@
   // Machines at the current area: one toggle at a time.
   function machineAction(s, c, target) {
     if (s.area === 'workshop' && s.forges) {
-      const want = target === 'workshop' ? forgePlan(s) : [];
+      const want = target === 'workshop' ? forgePlan(s, c) : [];
       for (const p of ['limb', 'head', 'torso']) {
         if (s.forges[p].on !== want.includes(p)) return { kind: 'forge', part: p, on: !s.forges[p].on };
       }
@@ -652,7 +680,7 @@
       if (fleet <= 0) lines.push(`Sky Raid: Captain Crook is up${c.spiritUse === 'always' || spiritBox(c, 'spiritKing') ? ' · Spirit on for her' : ''}`);
       else lines.push(`Sky Raid: ${s.items.globe}/${globesToSink(fleet, s, c)} Cannonballs · fleet ${fleet}/${max}${skySpirit(s, c) ? ' · Spirit +1 damage' : ''}`);
     }
-    const short = partsShort(s);
+    const short = partsShort(s, c);
     if (!destAllowed(s, c.destination)) {
       const e = destEnv(s, c.destination);
       lines.push(`Golems: ${e ? e.name : c.destination} needs ${e ? e.title_name : 'a higher title'}, pick another destination`);
