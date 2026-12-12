@@ -124,8 +124,6 @@
     fireCharm: false,
     fortressGo: 10,
     cinnamonGo: 18,
-    bellMode: 'never',         // 'never' | 'end' (bring golems home at the end) | 'spare' (above the reserve)
-    bellKeep: 75,
     useHats: false,
     hatKeep: 0,
     useScarves: false,
@@ -169,6 +167,7 @@
   }
   if ('spiritGlazed' in cfg) { cfg.spiritHill = cfg.spiritGlazed; delete cfg.spiritGlazed; }   // test builds: Glazed became Hill (any event cheese)
   delete cfg.showLog;
+  delete cfg.bellMode; delete cfg.bellKeep;   // Jingle Bells are automatic now (trip budget)
   delete cfg.skyRaid;   // test builds: the Sky Raid is part of the rotation like every area, no opt-out
   delete cfg.snowKeep;   // test builds: Snow goes into parts, its only automated use
   try { localStorage.removeItem('mhWinterHunt.log.v1'); } catch (e) { /* storage unavailable */ }
@@ -695,8 +694,12 @@
       const e = destEnv(s, c.destination);
       lines.push(`Golems: ${e ? e.name : c.destination} needs ${e ? e.title_name : 'a higher title'}, pick another destination`);
     }
-    if (!short.length) lines.push('Workshop: parts for 3 golems held');
+    const trips = tripBudget(s, c);
+    if (!short.length) lines.push(`Workshop: parts for ${trips.partsGolems} golems held`);
     else lines.push(`Workshop: ${s.items.cinnamon}/${Math.max(1, toNum(c.cinnamonGo))} Cinnamon · short ${short.join(', ')}`);
+    if (c.autoGolems !== false) {
+      lines.push(`Bells: ${toNum(s.items.bell)} · ${trips.reserve} kept for the end${trips.x ? ` · ${trips.x} extra trip${trips.x === 1 ? '' : 's'} (${trips.cin} Cinnamon)` : ''}`);
+    }
     return lines;
   }
 
@@ -1174,7 +1177,6 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
     <div class="mhwh-line" data-tip="Where all three golems go."><span class="mhwh-lbl">Destination</span><select data-c="destination"></select></div>
     <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="Off: never used.&#10;On: one per golem (+3 loot slots)."><span class="mhwh-lbl">Hats</span><input type="checkbox" data-c="useHats"></label><span class="mhwh-mini" data-tip="Never used below this.">Keep <input type="number" min="0" step="1" data-c="hatKeep"></span></div>
     <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="Off: never used.&#10;On: on your highest-level golem."><span class="mhwh-lbl">Scarves</span><input type="checkbox" data-c="useScarves"></label><span class="mhwh-mini" data-tip="Never used below this.">Keep <input type="number" min="0" step="1" data-c="scarfKeep"></span></div>
-    <div class="mhwh-line" data-tip="Rings a golem home early: 1 bell per hunt it has left.&#10;Never: not used.&#10;End of event: every golem home in the last hours.&#10;Parts waiting: also when parts wait and every slot is busy."><span class="mhwh-lbl">Jingle Bells</span><select data-c="bellMode"><option value="never">Never</option><option value="end">End of event</option><option value="spare">Parts waiting</option></select><span class="mhwh-mini" data-tip="Never used below this, plus 25 per golem out (for the end).">Keep <input type="number" min="0" step="1" data-c="bellKeep"></span></div>
     <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="When a free slot is missing parts:&#10;crafts them from Snow (head or torso 20, limb 10)&#10;and smashes spare heads and torsos for limbs."><span class="mhwh-lbl" style="width:auto">Parts from Snow</span><input type="checkbox" data-c="snowParts"></label></div>
     <div class="mhwh-sub">Bait</div>
     <div class="mhwh-line" data-tip="Farms Pecan; drops no golem parts.&#10;Used wherever Pecan and Glazed are not (order below)."><span class="mhwh-lbl">Standard</span><select data-c="standard">${STANDARD.map(([t, l]) => `<option value="${t}">${l}</option>`).join('')}</select></div>
