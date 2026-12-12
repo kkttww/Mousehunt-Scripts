@@ -597,19 +597,18 @@
 
     const out = s.golems.filter((g) => g.out);
     const idle = s.golems.filter((g) => !g.out && !g.canClaim);
-    // Jingle Bells (setting, off by default): End = every golem comes home when the event ends. Parts waiting
-    // ('spare') = also before that, but only when a full set of parts waits and every slot is busy (a bell is one
-    // hunt of a golem's trip, worth something only when a slot is the hold-up), the golem closest to home first,
-    // with bells above Keep plus 25 per golem out (enough to bring them all home at the end).
-    const bells = late ? c.bellMode === 'spare' || c.bellMode === 'end' : c.bellMode === 'spare' && !idle.length && hasParts(s.items);
-    if (out.length && bells) {
+    // Jingle Bells (automatic, the trip budget): a bell is one hunt of a golem's trip. Before the end a golem is rung
+    // home only when a full set of parts waits and every slot is busy, the closest to home first, keeping the
+    // reserve (25 per slot, to bring them all home at the end). At the end every bell brings golems home.
+    const budget = tripBudget(s, c);
+    const ringing = late || (!idle.length && hasParts(s.items));
+    if (out.length && ringing) {
       const first = out.slice().sort((a, b) => a.huntsLeft - b.huntsLeft)[0];
-      const spare = late ? s.items.bell : s.items.bell - Math.max(0, toNum(c.bellKeep)) - TRIP_HUNTS * out.length;
+      const spare = late ? s.items.bell : s.items.bell - budget.reserve;
       if (first.huntsLeft > 0 && spare >= first.huntsLeft) return { kind: 'ring', golem: first };
     }
 
-    const canRing = c.bellMode && c.bellMode !== 'never';
-    if (idle.length && hasParts(s.items) && destAllowed(s, c.destination) && (!late || (canRing && s.items.bell >= TRIP_HUNTS))) {
+    if (idle.length && hasParts(s.items) && destAllowed(s, c.destination) && (!late || s.items.bell >= TRIP_HUNTS)) {
       const slot = idle[0];
       // Hats and scarves only when switched on, above their reserve.
       const hat = !!c.useHats && above(s.items.hat, c.hatKeep) > 0;
@@ -633,6 +632,17 @@
       if (snow + smashable >= cost && !miss.head && !miss.torso) {
         return { kind: 'smash', part: spareHead >= spareTorso ? 'head' : 'torso' };
       }
+    }
+
+    // Bells short (or the end): parts above the target become Snow, Snow becomes bells. Never while a free slot
+    // waits on parts (its Snow comes first). At the end the target is the golems the bells can still send.
+    const waiting = idle.length && !hasParts(s.items);
+    if ((budget.bellsShort || late) && !waiting) {
+      const sets = late ? Math.floor((toNum(s.items.bell) + Math.floor(toNum(s.items.snow) / BELL_SNOW)) / TRIP_HUNTS) : budget.partsGolems;
+      const part = ['limb', 'head', 'torso'].find((p) => toNum(s.items[p]) > RECIPE[p] * sets);
+      if (part) return { kind: 'smash', part };
+      const qty = Math.min(5, Math.floor(toNum(s.items.snow) / BELL_SNOW));
+      if (qty > 0) return { kind: 'craftBell', qty };
     }
     return null;
   }
@@ -733,6 +743,7 @@
       case 'ring': return `Ring ${n} home (${g.golem.huntsLeft} Jingle Bells)`;
       case 'build': return `Send ${n} to ${destName(s, g.destination)}${g.hat ? ' + hat' : ''}${g.scarf ? ' + scarf' : ''}`;
       case 'craft': return `Craft a ${g.part} from Animated Snow`;
+      case 'craftBell': return `Craft ${g.qty} Jingle Bell${g.qty === 1 ? '' : 's'} from Animated Snow`;
       case 'smash': return `Smash a spare ${g.part} into Animated Snow`;
       default: return g.kind;
     }
@@ -913,6 +924,18 @@
         if (!(await waitFor(() => toNum((questNow().items || {})[ITEM[a.part]]) > before, 8000))) throw new Error('craft not confirmed');
         break;
       }
+      case 'craftBell': {
+        // The Recycle dialog's own Snow recipe (5 Snow each, never the bell packs): only when the Snow covers it.
+        const q = questNow();
+        const cost = toNum(q.recycle && q.recycle.items && q.recycle.items[ITEM.bell] && q.recycle.items[ITEM.bell].craft_cost) || BELL_SNOW;
+        const snow = toNum((q.items || {})[ITEM.snow]);
+        const qty = Math.min(5, a.qty, Math.floor(snow / cost));
+        if (qty < 1) throw new Error('not enough Animated Snow for a bell');
+        const before = s.items.bell;
+        await purchase(ITEM.bell, qty);
+        if (!(await waitFor(() => toNum((questNow().items || {})[ITEM.bell]) > before, 8000))) throw new Error('bell craft not confirmed');
+        break;
+      }
       case 'smash': await post(ENDPOINT.region, { action: 'smash_part', item_type: ITEM[a.part] }); break;
       case 'forge': {
         await post(ENDPOINT.workshop, { action: 'toggle_maker', maker_type: a.part });
@@ -935,7 +958,7 @@
     }
   }
 
-  const KIND_GROUP = { track: 'golem', upgrade: 'golem', claim: 'golem', ring: 'golem', build: 'golem', craft: 'golem', smash: 'golem', forge: 'machine', cannon: 'machine', spirit: 'spirit', travel: 'travel', bait: 'bait' };
+  const KIND_GROUP = { track: 'golem', upgrade: 'golem', claim: 'golem', ring: 'golem', build: 'golem', craft: 'golem', craftBell: 'golem', smash: 'golem', forge: 'machine', cannon: 'machine', spirit: 'spirit', travel: 'travel', bait: 'bait' };
   const backedOff = (kind) => (rt.backoff[kind] || 0) > Date.now();
 
   /* ------------------------------------------------------------------ *
