@@ -752,10 +752,22 @@
     return !c || c.status !== 'available';
   }
 
+  // Snowball Showdown shapes the game leaves out of possible_shapes. The Deluxe Magical Holiday Hat
+  // (8 cells; rotations from the game's CSS, "down" read off a finished board 2026-12-12).
+  const SB_EXTRA_SHAPES = {
+    magical_hat: { type: 'magical_hat', maps: {
+      default: [[0, 1, 1, 0], [0, 1, 1, 0], [1, 1, 1, 1]],
+      down: [[1, 1, 1, 1], [0, 1, 1, 0], [0, 1, 1, 0]],
+      left: [[1, 0, 0], [1, 1, 1], [1, 1, 1], [1, 0, 0]],
+      right: [[0, 0, 1], [1, 1, 1], [1, 1, 1], [0, 0, 1]],
+    } },
+  };
+
   // Snowball Showdown: the cell value to throw at, or null. Every placement (every rotation) of each
   // shape not found yet that touches no miss and no finished cell counts for its open cells; with open
   // hits, only placements over them count, 20x per hit covered, so a shape is finished before searching
-  // on. Busiest cell wins, ties go to the centre (simulated: 32 throws on a 4 shape board).
+  // on. A hit no known shape explains is followed next door. Busiest cell wins, ties go to the centre
+  // (simulated: 32 throws on a 4 shape board).
   function showdownPick(game) {
     if (!game || !game.is_active || game.is_complete || !game.board_rows) return null;
     const rows = game.board_rows.length;
@@ -764,7 +776,7 @@
     const st = cells.map((c) => c.status);
     const open = st.includes('hit');
     const score = new Array(cells.length).fill(0);
-    const shapes = {};
+    const shapes = Object.assign({}, SB_EXTRA_SHAPES);
     for (const v of Object.values(game.possible_shapes || {})) shapes[v.type] = v;
     for (const r of game.rewards || []) {
       if (r.status === 'complete' || !shapes[r.type]) continue;
@@ -783,6 +795,16 @@
           }
         }
       }
+    }
+    // open hits but no placement over them (an unknown shape): score the open cells next to each hit
+    if (open && !score.some((x, i) => x > 0 && st[i] === 'available')) {
+      st.forEach((s, i) => {
+        if (s !== 'hit') return;
+        const r = Math.floor(i / cols), c = i % cols;
+        for (const [n, ok] of [[i - cols, r > 0], [i + cols, r < rows - 1], [i - 1, c > 0], [i + 1, c < cols - 1]]) {
+          if (ok && st[n] === 'available') score[n] += 1;
+        }
+      });
     }
     const away = (i) => Math.abs(Math.floor(i / cols) - (rows - 1) / 2) + Math.abs((i % cols) - (cols - 1) / 2);
     let best = -1;
