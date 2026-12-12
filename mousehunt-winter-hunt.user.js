@@ -633,14 +633,21 @@
       }
     }
 
-    // Bells short (or the end): parts above the target become Snow, Snow becomes bells. Never while a free slot
-    // waits on parts (its Snow comes first). At the end the target is the golems the bells can still send.
+    // Bells short (or the end): Snow becomes bells, and while Cinnamon is planned into bells, limbs no head and torso
+    // can use (the limb forge's output above the target) become Snow. Waiting sets go out with the slots, never
+    // smashed before the end (a set is 8 bells, a third of a trip). Never while a free slot waits on parts (its Snow
+    // comes first). At the end every part the bells cannot send is smashed.
     const waiting = idle.length && !hasParts(s.items);
     if ((budget.bellsShort || late) && !waiting) {
-      const sets = late ? Math.floor((toNum(s.items.bell) + Math.floor(toNum(s.items.snow) / BELL_SNOW)) / TRIP_HUNTS) : budget.partsGolems;
-      const part = ['limb', 'head', 'torso'].find((p) => toNum(s.items[p]) > RECIPE[p] * sets);
-      if (part) return { kind: 'smash', part };
-      const qty = Math.min(5, Math.floor(toNum(s.items.snow) / BELL_SNOW));
+      if (late) {
+        const sets = Math.floor((toNum(s.items.bell) + Math.floor(toNum(s.items.snow) / BELL_SNOW)) / TRIP_HUNTS);
+        const part = ['limb', 'head', 'torso'].find((p) => toNum(s.items[p]) > RECIPE[p] * sets);
+        if (part) return { kind: 'smash', part };
+      } else if (budget.cinToBells > 0) {
+        const sets = Math.max(budget.partsGolems, Math.min(toNum(s.items.head), toNum(s.items.torso)));
+        if (toNum(s.items.limb) > RECIPE.limb * sets) return { kind: 'smash', part: 'limb' };
+      }
+      const qty = toNum(s.items.snow) >= 5 * BELL_SNOW ? 5 : (toNum(s.items.snow) >= BELL_SNOW ? 1 : 0);
       if (qty > 0) return { kind: 'craftBell', qty };
     }
     return null;
@@ -932,7 +939,7 @@
         const q = questNow();
         const cost = toNum(q.recycle && q.recycle.items && q.recycle.items[ITEM.bell] && q.recycle.items[ITEM.bell].craft_cost) || BELL_SNOW;
         const snow = toNum((q.items || {})[ITEM.snow]);
-        const qty = Math.min(5, a.qty, Math.floor(snow / cost));
+        const qty = a.qty === 5 && snow >= 5 * cost ? 5 : (snow >= cost ? 1 : 0);   // the dialog's 1 / 5 buttons only
         if (qty < 1) throw new Error('not enough Animated Snow for a bell');
         const before = s.items.bell;
         await purchase(ITEM.bell, qty);
