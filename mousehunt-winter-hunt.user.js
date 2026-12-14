@@ -104,12 +104,12 @@
     dryRun: true,              // fresh install starts paused
     autoTravel: true,
     autoGolems: true,
-    autoBait: false,
+    autoBait: true,
     autoMachines: true,        // forges, cannons, Festive Spirit
     destination: 'conclusion_cliffs',
-    standard: 'super_brie_cheese',
+    standard: 'gouda_cheese',      // SB+ drops ~7% more Pecan but sells for ~25x the price (user, 2026-12-14)
     glazedMode: 'smart',       // 'smart' (planned to the end of the event) | 'all' (everywhere) | 'never' (kept to sell)
-    useBells: true,            // Festive Jingle Bells (tradable): spent on rings at all
+    useBells: false,           // Festive Jingle Bells (tradable): spent on rings at all
     bellsKeep: 0,              // never spent below this
     snowParts: false,          // Animated Snow into the parts a free slot is missing
     glazedKeep: 0,
@@ -119,7 +119,7 @@
     spiritForges: false,       // Workshop with 2+ forges, only Spirit the cannons cannot use
     spiritHill: false,         // Cinnamon Hill on Pecan or Glazed, same
     spiritKing: true,          // while the Frost King or Captain Crook is up (user, 2026-12-11: on by default)
-    spiritKeep: 20,
+    spiritKeep: 0,
     fireCinnamon: true,        // cannons allowed to fire (each Hailstone adds one drop of that cannon's item)
     fireSnow: false,
     fireCharm: false,
@@ -132,10 +132,10 @@
     sbBar: true,               // Snowball Showdown: show the solver bar in the Showdown window
     sbKeepGoing: false,        // Snowball Showdown: start the next board when one is cleared
     sbKeep: 0,                 // Snowball Showdown: stop throwing at this many snowballs
-    sbDeluxe: false,           // Snowball Showdown: new boards are Deluxe (one Upgrade Dust) while any is held
+    sbDeluxe: true,            // Snowball Showdown: new boards are Deluxe (one Upgrade Dust) while any is held
     minimized: false,
-    showResources: true,
-    showSettings: false,
+    showResources: false,
+    showSettings: true,
   };
 
   /* ------------------------------------------------------------------ *
