@@ -108,8 +108,9 @@
     autoMachines: true,        // forges, cannons, Festive Spirit
     destination: 'conclusion_cliffs',
     standard: 'super_brie_cheese',
-    glazedMode: 'all',         // 'hill' (Cinnamon Hill with Festive Spirit) | 'first' (every Hill hunt) | 'all' (everywhere) | 'never'
-    pecanWhere: 'hill',        // 'hill' (Hill; elsewhere only what the Hill cannot use before the end) | 'all' (everywhere)
+    glazedMode: 'smart',       // 'smart' (planned to the end of the event) | 'all' (everywhere) | 'never' (kept to sell)
+    useBells: true,            // Festive Jingle Bells (tradable): spent on rings at all
+    bellsKeep: 0,              // never spent below this
     snowParts: false,          // Animated Snow into the parts a free slot is missing
     glazedKeep: 0,
     pecanMin: 20,              // out of Pecan: standard cheese until this many, then Pecan again
@@ -167,6 +168,9 @@
   }
   if ('spiritGlazed' in cfg) { cfg.spiritHill = cfg.spiritGlazed; delete cfg.spiritGlazed; }   // test builds: Glazed became Hill (any event cheese)
   delete cfg.showLog;
+  // Glazed / Pecan dropdowns became one Glazed plan (2026-12-12): Everywhere and Never stay, the rest became Smart.
+  if (!['smart', 'all', 'never'].includes(cfg.glazedMode)) cfg.glazedMode = 'smart';
+  delete cfg.pecanWhere;
   delete cfg.bellMode; delete cfg.bellKeep;   // Jingle Bells are automatic now (trip budget)
   delete cfg.skyRaid;   // test builds: the Sky Raid is part of the rotation like every area, no opt-out
   delete cfg.snowKeep;   // test builds: Snow goes into parts, its only automated use
@@ -392,27 +396,31 @@
     return spiritBox(c, 'spiritHill') ? b.spare : 0;
   }
 
-  // Extra golem trips the spare Jingle Bells and Cinnamon pay for, together (recomputed every tick from what is held).
-  // A trip = a set of parts + 25 bells (instant return frees the slot). reserve = 25 bells per slot, kept to bring
-  // every golem home at the end. x = the most trips with Cinnamon for the parts of slots + x golems plus, for bells
-  // the spare bells and Snow do not cover, 6 Cinnamon each (forge a part, smash it, craft the bell).
-  //   partsGolems: the forges' target; cinToBells: Cinnamon planned into bells at x; bellsShort: the next trip lacks
-  //   bells; cin: Cinnamon spent at x.
+  // Golem sets worth making from what is held, up to the end of the event (recomputed every tick). The slots carry
+  // `natural` trips by themselves before the end (one start every 25 hunts per slot, the last one rung home by the
+  // reserve), so sets up to that cost only parts (48 Cinnamon). A set beyond it needs a ring (25 bells): spare bells
+  // (above 25 per slot, the reserve) and Snow first, then 6 Cinnamon a bell (forge a limb, smash it, craft the bell).
+  // Sets = the most that held Cinnamon pays for, parts and bells together. Far from the end the slots outrun the
+  // parts and no Cinnamon goes into bells; near the end it does.
+  //   x: sets beyond each slot's next golem; partsGolems: the forges' target; cinToBells: Cinnamon planned into
+  //   bells; bellsShort: one more set would need bells nobody holds; cin: Cinnamon spent; natural: slot trips left.
   function tripBudget(s, c) {
     const base = s.golems.length;
     const reserve = TRIP_HUNTS * base;
-    const spare = Math.max(0, toNum(s.items.bell) - reserve);
+    const spare = Math.max(0, bellsHeld(s, c) - reserve);
     const snowBells = Math.floor(toNum(s.items.snow) / BELL_SNOW);
+    const left = eventHuntsLeft(s);
+    const natural = left === Infinity ? Infinity
+      : s.golems.reduce((n, g) => n + Math.max(0, Math.ceil((left - (g.out ? toNum(g.huntsLeft) : 0)) / TRIP_HUNTS)), 0);
     const partsCin = (n) => ['head', 'torso', 'limb'].reduce((sum, p) => sum + Math.max(0, RECIPE[p] * n - toNum(s.items[p])) * FORGE_STEPS[p], 0);
-    const bellCin = (x) => BELL_CIN * Math.max(0, TRIP_HUNTS * x - spare - snowBells);
+    const bellCin = (n) => (c.useBells === false ? (n > natural ? Infinity : 0)   // bells kept to sell: no rings
+      : BELL_CIN * Math.max(0, TRIP_HUNTS * Math.max(0, n - natural) - spare - snowBells));
     const cinHeld = toNum(s.items.cinnamon);
+    if (c.autoGolems === false) return { x: 0, reserve, spare, partsGolems: base, cinToBells: 0, bellsShort: false, cin: 0, natural };
     let x = 0;
-    if (!c || c.autoGolems !== false) {
-      while (x < 100 && partsCin(base + x + 1) + bellCin(x + 1) <= cinHeld) x++;
-    } else {
-      return { x: 0, reserve, spare, partsGolems: base, cinToBells: 0, bellsShort: false, cin: 0 };
-    }
-    return { x, reserve, spare, partsGolems: base + x, cinToBells: bellCin(x), bellsShort: bellCin(x + 1) > 0, cin: partsCin(base + x) + bellCin(x) };
+    while (x < 100 && partsCin(base + x + 1) + bellCin(base + x + 1) <= cinHeld) x++;
+    const n = base + x;
+    return { x, reserve, spare, partsGolems: n, cinToBells: bellCin(n), bellsShort: c.useBells !== false && bellCin(n + 1) > 0, cin: partsCin(n) + bellCin(n), natural };
   }
 
   // Parts short of the trip budget's golems (one per slot plus the extra trips), the slowest to forge first.
@@ -492,10 +500,11 @@
     // Stay while the Cannonballs sink it, or to finish a fleet already hit; a fresh fleet (after Crook) waits for enough.
     const fresh = s.area === 'sky' && s.fleetMax && fleet >= s.fleetMax;
     const balls = globesToSink(fleet, s, c);
-    if (sky && s.area === 'sky' && s.items.globe > 0 && (!fresh || s.items.globe >= balls)) return { area: 'sky', why: `firing at the fleet (${fleet} HP)` };
+    const last = eventHuntsLeft(s) <= TRIP_HUNTS;   // last hours: leftover Cannonballs go on whatever fleet is up
+    if (sky && s.area === 'sky' && s.items.globe > 0 && (!fresh || s.items.globe >= balls || last)) return { area: 'sky', why: `firing at the fleet (${fleet} HP)` };
     const hail = cannonOrder(s, c).length ? usableHail(s, c) : 0;   // no cannon ticked: no Fortress runs
     if (s.area === 'fortress' && hail > 0) return { area: 'fortress', why: `breaking the shield (${health} HP)` };
-    if (sky && s.items.globe >= balls) return { area: 'sky', why: `${s.items.globe} Cannonballs for the fleet (${fleet} HP)` };
+    if (sky && s.items.globe > 0 && (s.items.globe >= balls || last)) return { area: 'sky', why: `${s.items.globe} Cannonballs for the fleet (${fleet} HP)` };
     const need = hailToBreak(health, s, c);
     if (hail > 0 && (hail >= Math.min(need, Math.max(1, toNum(c.fortressGo))) || eventHuntsLeft(s) <= TRIP_HUNTS)) {
       return { area: 'fortress', why: `${hail} Hailstones for the shield (${health} HP)` };
@@ -504,8 +513,8 @@
     if (forges.length && (s.items.cinnamon >= Math.max(1, toNum(c.cinnamonGo)) || (s.area === 'workshop' && s.items.cinnamon >= 1))) {
       return { area: 'workshop', why: `forging ${forges.join(', ')}` };
     }
-    // Out of Pecan: standard cheese drops ~1.3 Cinnamon per catch at the Workshop, ~0.35 on the Hill (MHCT), and
-    // the forges burn it as it comes.
+    // Out of Pecan: standard cheese farms Pecan anywhere; at the Workshop the forges also run meanwhile. Cinnamon only
+    // drops on the Hill (user, 2026-12-12), so a Workshop stay always drains it and ends.
     if (m.pecanFarm && partsShort(s, c).length) return { area: 'workshop', why: 'out of Pecan, farming it while the forges run' };
     return { area: 'grove', why: 'collecting Cinnamon' };
   }
@@ -530,27 +539,48 @@
     return held ? held[0] : null;
   }
 
-  // Bait for `area`. Cinnamon Hill: Glazed by its rule, else Pecan; out of Pecan, standard cheese until
-  // pecanMin is back. Workshop / Fortress: standard cheese (their machines run on any bait, so the hunt also
-  // farms Pecan; MHCT: Pecan there gives ~0.10 golems per catch vs ~0.14 on the Hill), Pecan only when more is held
-  // than the event's hunts left could use on the Hill; Glazed / Pecan everywhere when the player says so.
+  // Bait for `area`, by the Glazed plan (c.glazedMode). Pecan and Glazed drop parts everywhere and Cinnamon only on the
+  // Hill (Glazed ~30% more); standard cheese only farms Pecan. Boss hunts (Frost King, Captain Crook): standard cheese.
+  //   smart: Pecan + Glazed above Keep cover the event's hunts left = event cheese everywhere, Pecan
+  //     first (leftover Glazed still sells); otherwise the Hill only (the one Cinnamon source), standard cheese
+  //     elsewhere. On the Hill: Glazed while Spirit is on there (doubled Cinnamon, where Glazed gains most), else Pecan,
+  //     then Glazed. Out of Pecan: standard cheese until pecanMin (m.pecanFarm), Glazed on the Hill meanwhile.
+  //   all (everywhere): Glazed in every area while above Keep (a big stock, or the player buys more; never bought here).
+  //   never: Glazed kept to sell; Pecan as in hold.
   // Out of standard cheese: any Pecan, then Glazed even below Keep. Hunting on beats an empty trap.
+  // Jingle Bells the script may spend (tradable: the player can keep them to sell).
+  const bellsHeld = (s, c) => (c.useBells === false ? 0 : above(s.items.bell, c.bellsKeep));
+
   const lastBait = (s) => (s.items.pecan > 0 ? ITEM.pecan : (s.items.glazed > 0 ? ITEM.glazed : null));
+
+  // Pecan + Glazed (above Keep, unless Never) against the event's hunts left: enough = event cheese in every area.
+  function cheesePlenty(s, c) {
+    const glazed = c.glazedMode === 'never' ? 0 : above(s.items.glazed, c.glazedKeep);
+    return toNum(s.items.pecan) + glazed >= eventHuntsLeft(s);
+  }
+  // Fewer full golem sets held than slots: a golem coming home would wait for parts (user goal: 3 golems always
+  // running). Pecan / Glazed drop parts in every area, standard cheese none, so event cheese goes everywhere meanwhile.
+  const setsShort = (s) => Math.floor(Math.min(toNum(s.items.head) / RECIPE.head, toNum(s.items.torso) / RECIPE.torso,
+    toNum(s.items.limb) / RECIPE.limb)) < s.golems.length;
+
 
   function baitPlan(s, m, c, area) {
     const std = standardBait(s, c);
-    const pecanOk = s.items.pecan > 0 && !m.pecanFarm;
-    const glazed = above(s.items.glazed, c.glazedKeep) > 0;
-    if (area === 'grove') {
-      if (glazed && (c.glazedMode === 'first' || c.glazedMode === 'all')) return ITEM.glazed;
-      if (glazed && c.glazedMode === 'hill' && s.canSpirit && spiritFree(s, c, 'grove') > 0) return ITEM.glazed;
-      if (pecanOk) return ITEM.pecan;
-      return std || lastBait(s);
-    }
     if (area === 'fortress' && (s.shield != null ? s.shield : m.shield) === 0) return std || lastBait(s);
     if (area === 'sky' && fleetHealth(s, m) <= 0) return std || lastBait(s);
+    const pecanOk = s.items.pecan > 0 && !m.pecanFarm;
+    const glazed = c.glazedMode !== 'never' && above(s.items.glazed, c.glazedKeep) > 0;
     if (glazed && c.glazedMode === 'all') return ITEM.glazed;
-    if (pecanOk && (c.pecanWhere === 'all' || s.items.pecan > eventHuntsLeft(s))) return ITEM.pecan;
+    if (area === 'grove') {
+      if (glazed && s.canSpirit && spiritFree(s, c, 'grove') > 0) return ITEM.glazed;
+      if (pecanOk) return ITEM.pecan;
+      if (glazed) return ITEM.glazed;
+      return std || lastBait(s);
+    }
+    if (cheesePlenty(s, c) || setsShort(s)) {
+      if (pecanOk) return ITEM.pecan;
+      if (glazed) return ITEM.glazed;
+    }
     return std || lastBait(s);
   }
 
@@ -597,17 +627,21 @@
     const out = s.golems.filter((g) => g.out);
     const idle = s.golems.filter((g) => !g.out && !g.canClaim);
     // Jingle Bells (automatic, the trip budget): a bell is one hunt of a golem's trip. Before the end a golem is rung
-    // home only when a full set of parts waits and every slot is busy, the closest to home first, keeping the
-    // reserve (25 per slot, to bring them all home at the end). At the end every bell brings golems home.
+    // home only when every slot is busy and more sets wait than there are slots: one set per slot stays for the golems
+    // coming home by themselves, so a ring never leaves a returning slot idle. Sets only pile up past that while the
+    // slots, not the parts, are the limit, the one case where a ring adds a trip instead of moving one earlier.
+    // Closest to home first, keeping the reserve (25 per slot, to bring them all home at the end). At the end every
+    // bell brings golems home.
     const budget = tripBudget(s, c);
-    const ringing = late || (!idle.length && hasParts(s.items));
+    const sets = Math.min(toNum(s.items.head) / RECIPE.head, toNum(s.items.torso) / RECIPE.torso, Math.floor(toNum(s.items.limb) / RECIPE.limb));
+    const ringing = late || (!idle.length && Math.floor(sets) > s.golems.length);
     if (out.length && ringing) {
       const first = out.slice().sort((a, b) => a.huntsLeft - b.huntsLeft)[0];
-      const spare = late ? s.items.bell : s.items.bell - budget.reserve;
+      const spare = late ? bellsHeld(s, c) : bellsHeld(s, c) - budget.reserve;
       if (first.huntsLeft > 0 && spare >= first.huntsLeft) return { kind: 'ring', golem: first };
     }
 
-    if (idle.length && hasParts(s.items) && destAllowed(s, c.destination) && (!late || s.items.bell >= TRIP_HUNTS)) {
+    if (idle.length && hasParts(s.items) && destAllowed(s, c.destination) && (!late || bellsHeld(s, c) >= TRIP_HUNTS)) {
       const slot = idle[0];
       // Hats and scarves only when switched on, above their reserve.
       const hat = !!c.useHats && above(s.items.hat, c.hatKeep) > 0;
@@ -638,9 +672,9 @@
     // smashed before the end (a set is 8 bells, a third of a trip). Never while a free slot waits on parts (its Snow
     // comes first). At the end every part the bells cannot send is smashed.
     const waiting = idle.length && !hasParts(s.items);
-    if ((budget.bellsShort || late) && !waiting) {
+    if ((budget.bellsShort || late) && !waiting && c.useBells !== false) {
       if (late) {
-        const sets = Math.floor((toNum(s.items.bell) + Math.floor(toNum(s.items.snow) / BELL_SNOW)) / TRIP_HUNTS);
+        const sets = Math.floor((bellsHeld(s, c) + Math.floor(toNum(s.items.snow) / BELL_SNOW)) / TRIP_HUNTS);
         const part = ['limb', 'head', 'torso'].find((p) => toNum(s.items[p]) > RECIPE[p] * sets);
         if (part) return { kind: 'smash', part };
       } else if (budget.cinToBells > 0) {
@@ -704,8 +738,16 @@
     const trips = tripBudget(s, c);
     if (!short.length) lines.push(`Workshop: parts for ${trips.partsGolems} golems held`);
     else lines.push(`Workshop: ${s.items.cinnamon}/${Math.max(1, toNum(c.cinnamonGo))} Cinnamon · short ${short.join(', ')}`);
+    const glazedUse = c.glazedMode === 'never' ? 0 : above(s.items.glazed, c.glazedKeep);
+    const huntsLeft = eventHuntsLeft(s);
+    if (c.glazedMode === 'all') lines.push(`Glazed: ${glazedUse} above Keep, every area · ${glazedUse ? `~${Math.round(glazedUse / HUNTS_PER_HOUR)} h of hunts` : 'none left, Smart rules meanwhile'}`);
+    else if (huntsLeft !== Infinity) {
+      const stock = toNum(s.items.pecan) + glazedUse;
+      lines.push(`Pecan${c.glazedMode === 'never' ? '' : ' + Glazed'}: ${stock} for ~${Math.round(huntsLeft)} hunts left · ${cheesePlenty(s, c) ? 'enough: every area' : setsShort(s) ? 'parts short: every area' : 'Hill only'}`);
+    }
     if (c.autoGolems !== false) {
-      lines.push(`Bells: ${toNum(s.items.bell)} · ${trips.reserve} kept for the end${trips.x ? ` · ${trips.x} extra trip${trips.x === 1 ? '' : 's'} (${trips.cin} Cinnamon)` : ''}`);
+      if (c.useBells === false) lines.push(`Bells: ${toNum(s.items.bell)} · not used, kept to sell`);
+      else lines.push(`Bells: ${toNum(s.items.bell)} · ${trips.reserve} kept for the end${trips.x ? ` · ${trips.x} extra trip${trips.x === 1 ? '' : 's'} (${trips.cin} Cinnamon)` : ''}`);
     }
     return lines;
   }
@@ -929,7 +971,7 @@
         break;
       }
       case 'craft': {
-        const before = s.items[a.part];
+        const before = toNum((questNow().items || {})[ITEM[a.part]]);   // read now, not the tick's snapshot
         await purchase(ITEM[a.part], 1);
         if (!(await waitFor(() => toNum((questNow().items || {})[ITEM[a.part]]) > before, 8000))) throw new Error('craft not confirmed');
         break;
@@ -941,9 +983,9 @@
         const snow = toNum((q.items || {})[ITEM.snow]);
         const qty = a.qty === 5 && snow >= 5 * cost ? 5 : (snow >= cost ? 1 : 0);   // the dialog's 1 / 5 buttons only
         if (qty < 1) throw new Error('not enough Animated Snow for a bell');
-        const before = s.items.bell;
+        const before = toNum((q.items || {})[ITEM.bell]);   // read now, not the tick's snapshot
         await purchase(ITEM.bell, qty);
-        if (!(await waitFor(() => toNum((questNow().items || {})[ITEM.bell]) > before, 8000))) throw new Error('bell craft not confirmed');
+        if (!(await waitFor(() => toNum((questNow().items || {})[ITEM.bell]) >= before + qty, 8000))) throw new Error('bell craft not confirmed');
         break;
       }
       case 'smash': await post(ENDPOINT.region, { action: 'smash_part', item_type: ITEM[a.part] }); break;
@@ -1111,13 +1153,18 @@
 #${PANEL_ID} .mhwh-res img{width:16px;height:16px;border-radius:3px;object-fit:contain;}
 #${PANEL_ID} .mhwh-res b{margin-left:auto;font-weight:600;}
 #${PANEL_ID} .mhwh-golems{margin:4px 0 0;color:#aab2c0;font-size:11px;line-height:1.5;}
-#${PANEL_ID} .mhwh-sub{color:#9ecbff;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;margin:10px 0 4px;padding-bottom:2px;border-bottom:1px solid #303747;}
-#${PANEL_ID} .mhwh-line{display:flex;align-items:center;gap:6px;margin:3px 0;}
+#${PANEL_ID} .mhwh-sub{color:#9ecbff;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;margin:8px 0 3px;padding-bottom:2px;border-bottom:1px solid #303747;}
+#${PANEL_ID} .mhwh-line{display:flex;align-items:center;gap:6px;margin:2px 0;}
 #${PANEL_ID} .mhwh-line select{flex:1;min-width:0;}
 #${PANEL_ID} .mhwh-lbl{flex:none;width:70px;}
 #${PANEL_ID} .mhwh-mini{flex:none;display:flex;align-items:center;gap:4px;color:#aab2c0;}
 #${PANEL_ID} .mhwh-hint{color:#8a93a3;font-size:11px;margin:0 0 4px;}
-#${PANEL_ID} .mhwh-plan{margin:4px 0 0 15px;color:#8a93a3;font-size:11px;line-height:1.45;white-space:pre-line;}
+#${PANEL_ID} .mhwh-plan{display:grid;grid-template-columns:auto 1fr;gap:1px 8px;margin:4px 0 0 15px;color:#8a93a3;font-size:11px;line-height:1.4;}
+#${PANEL_ID} .mhwh-plan > div{display:contents;}
+#${PANEL_ID} .mhwh-plan .mhwh-k{color:#aab2c0;white-space:nowrap;}
+#${PANEL_ID} .mhwh-trio{display:grid;grid-template-columns:repeat(3,1fr);gap:0 6px;margin:2px 0;}
+#${PANEL_ID} .mhwh-trio label.mhwh-chk{color:#e6e9ef !important;margin:2px 0;}
+#${PANEL_ID} .mhwh-trio .mhwh-mini input{width:42px !important;}
 #${PANEL_ID} .mhwh-mini input{width:46px !important;}
 #${PANEL_ID} label.mhwh-chk{flex:none;gap:3px;margin:3px 0;color:#aab2c0 !important;}
 #${PANEL_ID} label.mhwh-chk input{margin:0;}
@@ -1147,12 +1194,12 @@
     ['spiritHill', 'Hill', 'Doubles the Cinnamon (not parts) from Pecan and Glazed on the Hill.&#10;Forges get 2 to 3 times more from each Spirit.'],
     ['spiritForges', 'Forges', 'Doubles forge progress (2+ forges on): ~3 Cinnamon saved per Spirit.&#10;Only Spirit that Damage will not need.'],
     ['spiritCannons', 'Damage', '+1 damage per hunt to the Fortress shield and the Sky Raid fleet.&#10;Recommended. Forges and Hill only get Spirit this will not need.'],
-    ['spiritKing', 'Bosses', 'On while the Frost King or Captain Crook is up:&#10;doubles the festive loot of that catch.'],
+    ['spiritKing', 'Bosses', 'On while the Frost King or Captain Crook is up: doubles the festive loot of that catch.'],
   ];
 
   const TOGGLES = [
     ['autoTravel', 'Travel', 'Moves between Cinnamon Hill, the Workshop, the Fortress and the Sky Raid by what you hold.'],
-    ['autoGolems', 'Golems', 'Claims, upgrades, builds and sends golems; claims the reward track.'],
+    ['autoGolems', 'Golems', 'Claims, upgrades, builds and sends golems; claims the reward track.&#10;Rings a golem home early only when a spare set waits beyond one per slot.&#10;Keeps 25 bells per slot to bring every golem home at the end.'],
     ['autoMachines', 'Machines', 'Switches forges, cannons and Festive Spirit.'],
     ['autoBait', 'Bait', 'Arms the bait in the order under Settings, Bait.'],
   ];
@@ -1182,19 +1229,25 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
   <details class="mhwh-sec" data-fold="showSettings"><summary>Settings</summary>
     <div class="mhwh-sub">Golems</div>
     <div class="mhwh-line" data-tip="Where all three golems go."><span class="mhwh-lbl">Destination</span><select data-c="destination"></select></div>
-    <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="Off: never used.&#10;On: one per golem (+3 loot slots)."><span class="mhwh-lbl">Hats</span><input type="checkbox" data-c="useHats"></label><span class="mhwh-mini" data-tip="Never used below this.">Keep <input type="number" min="0" step="1" data-c="hatKeep"></span></div>
-    <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="Off: never used.&#10;On: on your highest-level golem."><span class="mhwh-lbl">Scarves</span><input type="checkbox" data-c="useScarves"></label><span class="mhwh-mini" data-tip="Never used below this.">Keep <input type="number" min="0" step="1" data-c="scarfKeep"></span></div>
-    <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="When a free slot is missing parts:&#10;crafts them from Snow (head or torso 20, limb 10)&#10;and smashes spare heads and torsos for limbs."><span class="mhwh-lbl" style="width:auto">Parts from Snow</span><input type="checkbox" data-c="snowParts"></label></div>
+    <div class="mhwh-trio">
+      <label class="mhwh-chk" data-tip="Magical Holiday Hats, tradable on the Marketplace.&#10;On: one per golem (+3 loot slots).&#10;Off: never used."><input type="checkbox" data-c="useHats">Hats</label>
+      <label class="mhwh-chk" data-tip="Festive Jingle Bells, tradable on the Marketplace.&#10;A ring costs 1 bell per hunt left and buys one extra trip; selling may be worth more.&#10;On: rings spare sets out; Snow becomes bells when short.&#10;Off: never spent or crafted."><input type="checkbox" data-c="useBells">Bells</label>
+      <label class="mhwh-chk" data-tip="Golem scarves.&#10;On: on your highest-level golem.&#10;Off: never used."><input type="checkbox" data-c="useScarves">Scarves</label>
+      <span class="mhwh-mini" data-tip="Hats: never used below this.">Keep <input type="number" min="0" step="1" data-c="hatKeep"></span>
+      <span class="mhwh-mini" data-tip="Bells: never spent below this.">Keep <input type="number" min="0" step="1" data-c="bellsKeep"></span>
+      <span class="mhwh-mini" data-tip="Scarves: never used below this.">Keep <input type="number" min="0" step="1" data-c="scarfKeep"></span>
+    </div>
+    <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="Crafts the parts a free slot is missing from Snow (head or torso 20, limb 10) and smashes spare heads and torsos for limbs.&#10;Recommended: cheaper per trip than Snow into bells."><span class="mhwh-lbl" style="width:auto">Parts from Snow</span><input type="checkbox" data-c="snowParts"></label></div>
     <div class="mhwh-sub">Bait</div>
     <div class="mhwh-line" data-tip="Farms Pecan; drops no golem parts.&#10;Used wherever Pecan and Glazed are not (order below)."><span class="mhwh-lbl">Standard</span><select data-c="standard">${STANDARD.map(([t, l]) => `<option value="${t}">${l}</option>`).join('')}</select></div>
-    <div class="mhwh-line" data-tip="Drops golem parts; on the Hill also Cinnamon, so best there.&#10;Hill: Hill only; standard cheese elsewhere farms more.&#10;Everywhere: all areas, for a big stock.&#10;Refill: out of Pecan, standard cheese until this many."><span class="mhwh-lbl">Pecan</span><select data-c="pecanWhere"><option value="hill">Hill</option><option value="all">Everywhere</option></select><span class="mhwh-mini">Refill <input type="number" min="0" step="1" data-c="pecanMin"></span></div>
-    <div class="mhwh-line" data-tip="~30% more drops than Pecan; used first where allowed.&#10;With Spirit: on the Hill while Spirit is on there.&#10;Hill: every Hill hunt.&#10;Everywhere: all areas.&#10;Never: not used."><span class="mhwh-lbl">Glazed</span><select data-c="glazedMode"><option value="hill">With Spirit</option><option value="first">Hill</option><option value="all">Everywhere</option><option value="never">Never</option></select><span class="mhwh-mini" data-tip="Never used below this (it sells on the market).">Keep <input type="number" min="0" step="1" data-c="glazedKeep"></span></div>
+    <div class="mhwh-line" data-tip="~30% more drops than Pecan. Tradable on the Marketplace.&#10;Smart: Pecan first, then Glazed. Away from the Hill only while a slot lacks a waiting set of parts, or once they cover the hunts left.&#10;Everywhere: every area while above Keep.&#10;Never: kept to sell, Pecan only."><span class="mhwh-lbl">Glazed</span><select data-c="glazedMode"><option value="smart">Smart</option><option value="all">Everywhere</option><option value="never">Never</option></select><span class="mhwh-mini" data-tip="Never used below this (it sells on the market).">Keep <input type="number" min="0" step="1" data-c="glazedKeep"></span></div>
+    <div class="mhwh-line" data-tip="Out of Pecan, standard cheese farms it up to this many."><span class="mhwh-lbl">Refill to</span><input type="number" min="0" step="1" data-c="pecanMin"><span class="mhwh-mini">Pecan</span></div>
     <div class="mhwh-hint" data-f="baitHint" style="white-space:pre-line"></div>
     <div class="mhwh-sub">Travel</div>
-    <div class="mhwh-line" data-tip="Goes to forge at this much Cinnamon, while parts for 3 golems are short.&#10;Out of Pecan: goes anyway."><span class="mhwh-lbl">Workshop at</span><input type="number" min="0" step="1" data-c="cinnamonGo"><span class="mhwh-mini">Cinnamon</span></div>
+    <div class="mhwh-line" data-tip="Goes to forge at this much Cinnamon, while it can make golem parts.&#10;Out of Pecan: goes anyway."><span class="mhwh-lbl">Workshop at</span><input type="number" min="0" step="1" data-c="cinnamonGo"><span class="mhwh-mini">Cinnamon</span></div>
     <div class="mhwh-line" data-tip="Goes to fire the cannons at this many Hailstones.&#10;Only sets how often: the shield keeps its damage."><span class="mhwh-lbl">Fortress at</span><input type="number" min="0" step="1" data-c="fortressGo"><span class="mhwh-mini">Hailstones</span></div>
     <div class="mhwh-sub">Cannons</div>
-    <div class="mhwh-line" data-tip="The drops you want: each Hailstone adds one of its cannon's item.&#10;How many fire at once is worked out (below)."><span class="mhwh-lbl">Fire</span><label class="mhwh-chk"><input type="checkbox" data-c="fireSnow">Snow</label><label class="mhwh-chk"><input type="checkbox" data-c="fireCinnamon">Cinnamon</label><label class="mhwh-chk"><input type="checkbox" data-c="fireCharm">Charm</label></div>
+    <div class="mhwh-checks" data-tip="Each Hailstone adds one item from its cannon: tick the drops you want.&#10;How many fire at once is worked out (below)."><label class="mhwh-chk"><input type="checkbox" data-c="fireSnow">Snow</label><label class="mhwh-chk"><input type="checkbox" data-c="fireCinnamon">Cinnamon</label><label class="mhwh-chk"><input type="checkbox" data-c="fireCharm">Charm</label></div>
     <div class="mhwh-hint" data-f="cannonHint"></div>
     <div class="mhwh-sub">Snowball Showdown</div>
     <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="Shows the Solve bar in the Snowball Showdown window.&#10;Off: no bar. It only throws when you press Solve."><span class="mhwh-lbl" style="width:auto">Solver bar</span><input type="checkbox" data-c="sbBar"></label></div>
@@ -1218,7 +1271,7 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
         tip.textContent = '';
         for (const ln of row.dataset.tip.split('\n')) {
           const div = document.createElement('div');
-          const m = ln.match(/^([A-Z][\w ]{0,18}):\s(.*)$/);
+          const m = ln.match(/^(On|Off|Smart|Always|Everywhere|Never|Paused|Running):\s(.*)$/);
           if (m) { const b = document.createElement('b'); b.textContent = `${m[1]}: `; div.append(b, m[2]); } else div.textContent = ln;
           tip.appendChild(div);
         }
@@ -1386,11 +1439,8 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
     fillDestinations();
     for (const el of panel.querySelectorAll('[data-r]')) el.textContent = Number(s.items[el.dataset.r] || 0).toLocaleString();
     fillIcons();
-    const shield = s.shield != null ? s.shield : mem.shield;
     const lines = s.golems.map((g) => `Golem ${g.slot + 1} · L${g.level} · ${g.canClaim ? 'back, ready to claim' : g.out ? `${g.where}, ${g.huntsLeft} hunts left` : 'home'}`);
-    lines.push(`Shield ${shield == null ? '?' : shield}/${SHIELD_MAX}${mem.fkEscapes ? ` · Frost King escapes ${mem.fkEscapes}` : ''} · Track ${toNum(s.track.progress)} golems`);
-    const fleet = s.fleet != null ? s.fleet : mem.fleet;
-    if (s.skyOk && fleet != null) lines.push(`Fleet ${fleet}/${s.fleetMax || mem.fleetMax || FLEET_MAX}${fleet === 0 ? ' · Captain Crook is up' : ''}`);
+    lines.push(`Reward track: ${toNum(s.track.progress)} golems${mem.fkEscapes ? ` · Frost King escapes ${mem.fkEscapes}` : ''}`);
     panel.querySelector('[data-f="golems"]').textContent = lines.join('\n');
     panel.querySelector('[data-f="golems"]').style.whiteSpace = 'pre-line';
     panel.querySelector('[data-f="cannonHint"]').textContent = cannonHint(s);
@@ -1403,16 +1453,49 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
     if ((cfg.spiritUse || 'smart') !== 'smart') delete sh.dataset.tip;
     else sh.dataset.tip = `Cannons keep ~1 Spirit per Hailstone still to come: ~${ahead}.
 The rest goes to the other ticks.`;
-    panel.querySelector('[data-f="plan"]').textContent = plan.slice(1).join('\n');
+    renderPlan(plan.slice(1));
+  }
+
+  // Summary rows: a short label and value; the full outlook line is the tooltip.
+  function planRow(line) {
+    const i = line.indexOf(': ');
+    let k = i > 0 ? line.slice(0, i) : '';
+    let v = i > 0 ? line.slice(i + 2) : line;
+    if (/^(Pecan|Pecan \+ Glazed)$/.test(k)) k = 'Cheese';
+    v = v.replace(' · Spirit +1 damage', '').replace(' hunts left', ' hunts').replace('enough: every area', 'every area').replace('parts short: every area', 'every area').replace(', every area', '')
+      .replace(/ · short (.+)$/, (x, list) => { const n = list.split(', ').length; return ` · ${n} part${n === 1 ? '' : 's'} short`; });
+    if (k === 'Bells') v = v.replace(/^\d+ · (?!not)/, '').replace(' kept for the end', ' for the end').replace(/ \(\d+ Cinnamon\)$/, '');
+    return [k, v];
+  }
+
+  let planKey = '';
+  function renderPlan(lines) {
+    const key = lines.join('\n');
+    if (key === planKey) return;
+    planKey = key;
+    const box = panel.querySelector('[data-f="plan"]');
+    box.textContent = '';
+    for (const line of lines) {
+      const [k, v] = planRow(line);
+      const row = document.createElement('div');
+      const a = document.createElement('span');
+      a.className = 'mhwh-k';
+      a.textContent = k;
+      const b = document.createElement('span');
+      b.textContent = v;
+      row.append(a, b);
+      if (`${k}: ${v}` !== line) { a.dataset.tip = line; b.dataset.tip = line; }
+      box.appendChild(row);
+    }
   }
 
   // The bait order, first choice first, in words.
   function baitHint() {
     const std = (BAIT_LABEL[cfg.standard] || 'standard').replace('SUPER|brie+', 'SB+');
-    const g = cfg.glazedMode;
-    const hill = [g === 'hill' ? 'Glazed (with Spirit)' : (g === 'first' || g === 'all') ? 'Glazed' : '', 'Pecan', std].filter(Boolean);
-    const away = [g === 'all' ? 'Glazed' : '', cfg.pecanWhere === 'all' ? 'Pecan' : '', std].filter(Boolean);
-    return `Hill: ${hill.join(' > ')}\nWorkshop, Fortress: ${away.join(' > ')}`;
+    if (cfg.glazedMode === 'all') return `Every area: Glazed > Pecan (Hill) > ${std}\nBosses: ${std}`;
+    if (cfg.glazedMode === 'never') return `Hill: Pecan > ${std}\nElsewhere: Pecan while parts are short, else ${std}`;
+    const hill = spiritBox(cfg, 'spiritHill') ? 'Glazed+Spirit > Pecan > Glazed' : 'Pecan > Glazed';
+    return `Hill: ${hill} > ${std}\nElsewhere: Pecan > Glazed while parts are short, else ${std}`;
   }
 
   // What the Fortress would fire now, in words.
@@ -1427,9 +1510,9 @@ The rest goes to the other ticks.`;
     const each = Number(dmg.toFixed(2));
     if (k.kind === 'none') {
       return spiritBox(cfg, 'spiritCannons') ? `${names} · 1 damage per Hailstone (no Spirit above Keep)`
-        : `${names} · 1 damage per Hailstone · Recommended: tick Spirit Damage for up to 2`;
+        : `${names} · 1 damage per Hailstone · tick Damage for 2`;
     }
-    const tail = k.kind === 'one' || k.kind === 'each' ? ', the most' : ' (2 with one Spirit per Hailstone)';
+    const tail = k.kind === 'one' || k.kind === 'each' ? '' : ' (2 with more Spirit)';
     return `${names} + Spirit · ${each} damage per Hailstone${tail}`;
   }
 
