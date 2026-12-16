@@ -484,10 +484,19 @@
     return order.slice(0, Math.min(n, hail));
   }
 
-  // Hailstones needed to bring the shield down from `health` with the current plan.
+  // Hailstones needed to bring the shield down from `health` with the current plan. Spirit adds its +1 (per cannon
+  // when s.spiritEach) only on as many hunts as it is held.
   function hailToBreak(health, s, c) {
     const n = Math.max(1, cannonPlan(s, c).length);
-    return Math.ceil(health / damagePerHail(n, spiritFree(s, c, 'fortress') > 0, s.spiritEach));
+    let left = toNum(health), hail = 0, sp = spiritFree(s, c, 'fortress');
+    while (left > 0) {
+      const lit = sp > 0;
+      const k = Math.min(n, lit ? (s.spiritEach ? Math.ceil(left / 2) : Math.max(1, left - 1)) : left);
+      hail += k;
+      left -= k + (lit ? (s.spiritEach ? k : 1) : 0);
+      sp--;
+    }
+    return hail;
   }
 
   // Which area to hunt in. Hysteresis: a run, once started, lasts while its fuel lasts.
@@ -530,8 +539,11 @@
   // Festive Spirit is +1 fleet damage per hunt at the Sky Raid (user, 2026-12-11), used there under Cannons (or Always).
   const skySpirit = (s, c) => !!s.canSpirit && spiritBox(c, 'spiritCannons') && above(s.items.spirit, c.spiritKeep) > 0;
 
-  // Cannonballs that sink a fleet of this health: one per hunt, 2 damage with Spirit on.
-  const globesToSink = (fleet, s, c) => Math.ceil(fleet / (skySpirit(s, c) ? 2 : 1));
+  // Cannonballs that sink a fleet of this health: one per hunt, 2 damage on the hunts Spirit is held for.
+  const globesToSink = (fleet, s, c) => {
+    const sp = skySpirit(s, c) ? above(s.items.spirit, c.spiritKeep) : 0;
+    return Math.max(Math.ceil(fleet / 2), fleet - sp);
+  };
 
   function standardBait(s, c) {
     if (s.items[c.standard] > 0) return c.standard;
