@@ -108,7 +108,8 @@
     autoMachines: true,        // forges, cannons, Festive Spirit
     destination: 'conclusion_cliffs',
     standard: 'gouda_cheese',      // SB+ drops ~7% more Pecan but sells for ~25x the price (user, 2026-12-14)
-    glazedMode: 'smart',       // 'smart' (planned to the end of the event) | 'all' (everywhere) | 'never' (kept to sell)
+    goal: 'board',             // 'board' (Elf Hunt leaderboard) | 'loot' (most golem trips); Glazed Use / Never follow it
+    glazedMode: 'smart',       // 'smart' (Use: as the goal says) | 'all' (everywhere) | 'never' (kept to sell)
     useBells: false,           // Festive Jingle Bells (tradable): spent on rings at all
     bellsKeep: 0,              // never spent below this
     snowParts: false,          // Animated Snow into the parts a free slot is missing
@@ -170,6 +171,7 @@
   delete cfg.showLog;
   // Glazed / Pecan dropdowns became one Glazed plan (2026-12-12): Everywhere and Never stay, the rest became Smart.
   if (!['smart', 'all', 'never'].includes(cfg.glazedMode)) cfg.glazedMode = 'smart';
+  if (!['board', 'loot'].includes(cfg.goal)) cfg.goal = 'board';
   delete cfg.pecanWhere;
   delete cfg.bellMode; delete cfg.bellKeep;   // Jingle Bells are automatic now (trip budget)
   delete cfg.skyRaid;   // test builds: the Sky Raid is part of the rotation like every area, no opt-out
@@ -521,6 +523,17 @@
     // Smart / Never (Elf Hunt plan, user 2026-12-17): Pecan only at the Workshop (Elves; the forges run on every hunt
     // there), and out of Pecan the Hill: standard cheese farms Pecan (Candy Cane, the most points), Glazed when Cinnamon
     // runs low. Event cheese everywhere only once it covers the hunts left (baitPlan).
+    // Most loot (c.goal 'loot', user 2026-12-17): event cheese on the Hill (the only Cinnamon), standard cheese at the
+    // Workshop while the forges have work (it farms Pecan there too); Pecan goes to the Workshop only while Cinnamon is
+    // piled up (CIN_RICH, back to the Hill under CIN_LOW), so the forges keep up with the Hill.
+    if (c.glazedMode !== 'all' && c.goal === 'loot') {
+      const forges = forgePlan(s, c).length > 0;
+      const cin = toNum(s.items.cinnamon);
+      if (forges && (cin >= CIN_RICH || (s.area === 'workshop' && cin >= CIN_LOW))) return { area: 'workshop', why: `forging the Cinnamon pile (${cin})` };
+      if (hillEvent(s, m, c)) return { area: 'grove', why: 'event cheese for Cinnamon' };
+      if (forges) return { area: 'workshop', why: 'farming Pecan while the forges run' };
+      return { area: 'grove', why: 'farming Pecan on standard cheese' };
+    }
     if (c.glazedMode !== 'all') {
       if (!m.pecanFarm && s.items.pecan > 0) return { area: 'workshop', why: 'Pecan for Elves, forges running' };
       return { area: 'grove', why: hillGlazed(s, c) ? 'Glazed for Cinnamon' : 'farming Pecan on standard cheese' };
@@ -586,7 +599,9 @@
   // trips): while fewer full sets are held than slots, Pecan then Glazed in every area.
   const setsShort = (s) => Math.floor(Math.min(toNum(s.items.head) / RECIPE.head, toNum(s.items.torso) / RECIPE.torso,
     toNum(s.items.limb) / RECIPE.limb)) < s.golems.length;
-  const CIN_RICH = 240;
+  const CIN_RICH = 240, CIN_LOW = 120;
+  const glazedFree = (s, c) => c.glazedMode !== 'never' && above(s.items.glazed, c.glazedKeep) > 0;
+  const hillEvent = (s, m, c) => glazedFree(s, c) || (s.items.pecan > 0 && !m.pecanFarm);   // Most loot: event cheese for the Hill
   const hillGlazed = (s, c) => c.glazedMode !== 'never' && above(s.items.glazed, c.glazedKeep) > 0
     && toNum(s.items.cinnamon) < CIN_RICH;
 
@@ -606,7 +621,11 @@
       if (glazed) return ITEM.glazed;
     }
     if (area === 'workshop' && pecanOk) return ITEM.pecan;
-    if (area === 'grove' && hillGlazed(s, c)) return ITEM.glazed;
+    if (c.goal === 'loot' && area === 'grove') {   // Most loot: Glazed then Pecan on the Hill
+      if (glazed) return ITEM.glazed;
+      if (pecanOk) return ITEM.pecan;
+    }
+    if (area === 'grove' && c.goal !== 'loot' && hillGlazed(s, c)) return ITEM.glazed;
     return std || lastBait(s);
   }
 
@@ -767,10 +786,10 @@
     else lines.push(`Workshop: ${s.items.cinnamon}/${Math.max(1, toNum(c.cinnamonGo))} Cinnamon · short ${short.join(', ')}`);
     const glazedUse = c.glazedMode === 'never' ? 0 : above(s.items.glazed, c.glazedKeep);
     const huntsLeft = eventHuntsLeft(s);
-    if (c.glazedMode === 'all') lines.push(`Glazed: ${glazedUse} above Keep, every area · ${glazedUse ? `~${Math.round(glazedUse / HUNTS_PER_HOUR)} h of hunts` : 'none left, Smart rules meanwhile'}`);
+    if (c.glazedMode === 'all') lines.push(`Glazed: ${glazedUse} above Keep, every area · ${glazedUse ? `~${Math.round(glazedUse / HUNTS_PER_HOUR)} h of hunts` : 'none left, Pecan on the Hill meanwhile'}`);
     else if (huntsLeft !== Infinity) {
       const stock = toNum(s.items.pecan) + glazedUse;
-      lines.push(`Pecan${c.glazedMode === 'never' ? '' : ' + Glazed'}: ${stock} for ~${Math.round(huntsLeft)} hunts left · ${cheesePlenty(s, c) ? 'enough: every area' : c.glazedMode === 'all' ? 'Glazed everywhere' : setsShort(s) ? 'parts short: every area' : 'Workshop (Elves)'}`);
+      lines.push(`Pecan${c.glazedMode === 'never' ? '' : ' + Glazed'}: ${stock} for ~${Math.round(huntsLeft)} hunts left · ${cheesePlenty(s, c) ? 'enough: every area' : c.glazedMode === 'all' ? 'Glazed everywhere' : setsShort(s) ? 'parts short: every area' : c.goal === 'loot' ? 'Hill (Cinnamon)' : 'Workshop (Elves)'}`);
     }
     if (c.autoGolems !== false) {
       if (c.useBells === false) lines.push(`Bells: ${toNum(s.items.bell)} · not used, kept to sell`);
@@ -1266,12 +1285,13 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
     </div>
     <div class="mhwh-line"><label class="mhwh-line" style="flex:1" data-tip="Crafts the parts a free slot is missing from Snow (head or torso 20, limb 10) and smashes spare heads and torsos for limbs.&#10;Recommended: cheaper per trip than Snow into bells."><span class="mhwh-lbl" style="width:auto">Parts from Snow</span><input type="checkbox" data-c="snowParts"></label></div>
     <div class="mhwh-sub">Bait</div>
+    <div class="mhwh-line" data-tip="What the bait and travel plan play for. Both keep 3 golems running.&#10;Leaderboard: Pecan at the Workshop for Elves, ~1,000 more points.&#10;Most loot: event cheese on the Hill for Cinnamon, ~16% more golem trips."><span class="mhwh-lbl">Goal</span><select data-c="goal"><option value="board">Leaderboard</option><option value="loot">Most loot</option></select></div>
     <div class="mhwh-line" data-tip="Farms Pecan, drops no golem parts. Most Elf Hunt mice come to it.&#10;Used out of Pecan (on the Hill), at the Fortress, the Sky Raid and on bosses."><span class="mhwh-lbl">Standard</span><select data-c="standard">${STANDARD.map(([t, l]) => `<option value="${t}">${l}</option>`).join('')}</select></div>
-    <div class="mhwh-line" data-tip="~30% more drops than Pecan but half the Elves. Tradable on the Marketplace.&#10;Smart: Pecan at the Workshop, Glazed on the Hill under 240 Cinnamon. Both everywhere while sets are short or once they cover the hunts left.&#10;Everywhere: every area while above Keep.&#10;Never: kept to sell, Pecan only."><span class="mhwh-lbl">Glazed</span><select data-c="glazedMode"><option value="smart">Smart</option><option value="all">Everywhere</option><option value="never">Never</option></select><span class="mhwh-mini" data-tip="Never used below this (it sells on the market).">Keep <input type="number" min="0" step="1" data-c="glazedKeep"></span></div>
+    <div class="mhwh-line" data-tip="~30% more drops than Pecan but half the Elves. Tradable on the Marketplace.&#10;Use: where the Goal says (hint below).&#10;Everywhere: every area while above Keep, its own travel plan.&#10;Never: kept to sell, Pecan only."><span class="mhwh-lbl">Glazed</span><select data-c="glazedMode"><option value="smart">Use</option><option value="all">Everywhere</option><option value="never">Never</option></select><span class="mhwh-mini" data-tip="Never used below this (it sells on the market).">Keep <input type="number" min="0" step="1" data-c="glazedKeep"></span></div>
     <div class="mhwh-line" data-tip="Out of Pecan, standard cheese on the Hill farms it up to this many."><span class="mhwh-lbl">Refill to</span><input type="number" min="0" step="1" data-c="pecanMin"><span class="mhwh-mini">Pecan</span></div>
     <div class="mhwh-hint" data-f="baitHint" style="white-space:pre-line"></div>
     <div class="mhwh-sub">Travel</div>
-    <div class="mhwh-line" data-tip="Everywhere: goes to forge at this much Cinnamon, while it can make golem parts.&#10;Smart and Never do not use it: the forges run on the Workshop's Pecan hunts."><span class="mhwh-lbl">Workshop at</span><input type="number" min="0" step="1" data-c="cinnamonGo"><span class="mhwh-mini">Cinnamon</span></div>
+    <div class="mhwh-line" data-f="cinGoRow" data-tip="Glazed Everywhere: goes to forge at this much Cinnamon, while it can make golem parts."><span class="mhwh-lbl">Workshop at</span><input type="number" min="0" step="1" data-c="cinnamonGo"><span class="mhwh-mini">Cinnamon</span></div>
     <div class="mhwh-line" data-tip="Goes to fire the cannons at this many Hailstones.&#10;Only sets how often: the shield keeps its damage."><span class="mhwh-lbl">Fortress at</span><input type="number" min="0" step="1" data-c="fortressGo"><span class="mhwh-mini">Hailstones</span></div>
     <div class="mhwh-sub">Cannons</div>
     <div class="mhwh-checks" data-tip="Each Hailstone adds one item from its cannon: tick the drops you want.&#10;How many fire at once is worked out (below)."><label class="mhwh-chk"><input type="checkbox" data-c="fireSnow">Snow</label><label class="mhwh-chk"><input type="checkbox" data-c="fireCinnamon">Cinnamon</label><label class="mhwh-chk"><input type="checkbox" data-c="fireCharm">Charm</label></div>
@@ -1298,7 +1318,7 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
         tip.textContent = '';
         for (const ln of row.dataset.tip.split('\n')) {
           const div = document.createElement('div');
-          const m = ln.match(/^(On|Off|Smart|Always|Everywhere|Never|Paused|Running):\s(.*)$/);
+          const m = ln.match(/^(On|Off|Smart|Use|Always|Everywhere|Never|Leaderboard|Most loot|Paused|Running):\s(.*)$/);
           if (m) { const b = document.createElement('b'); b.textContent = `${m[1]}: `; div.append(b, m[2]); } else div.textContent = ln;
           tip.appendChild(div);
         }
@@ -1460,6 +1480,7 @@ ${SPIRIT_USES.map(([k, t, tip]) => `      <label class="mhwh-chk" data-tip="${ti
     if (detail) line.appendChild(document.createTextNode(` · ${detail}`));
     for (const dot of panel.querySelectorAll('.mhwh-dot')) dot.style.setProperty('--c', `var(--${kind})`);
 
+    panel.querySelector('[data-f="cinGoRow"]').style.display = cfg.glazedMode === 'all' ? '' : 'none';
     const s = readState();
     panel.classList.toggle('mhwh-away', !s);
     if (!s) return;
@@ -1488,10 +1509,11 @@ The rest goes to the other ticks.`;
     const i = line.indexOf(': ');
     let k = i > 0 ? line.slice(0, i) : '';
     let v = i > 0 ? line.slice(i + 2) : line;
-    if (/^(Pecan|Pecan \+ Glazed)$/.test(k)) k = 'Cheese';
+    if (/^(Pecan|Pecan \+ Glazed)$/.test(k)) { k = 'Cheese'; v = v.replace(' for ~', ' · ~').replace('Workshop (Elves)', 'Elves').replace('Hill (Cinnamon)', 'loot'); }
     v = v.replace(' · Spirit +1 damage', '').replace(' hunts left', ' hunts').replace('enough: every area', 'every area').replace('parts short: every area', 'every area').replace(', every area', '')
       .replace(/ · short (.+)$/, (x, list) => { const n = list.split(', ').length; return ` · ${n} part${n === 1 ? '' : 's'} short`; });
-    if (k === 'Bells') v = v.replace(/^\d+ · (?!not)/, '').replace(' kept for the end', ' for the end').replace(/ \(\d+ Cinnamon\)$/, '');
+    if (k === 'Workshop') v = v.replace(/ \(~\d+ sets\)/, '');
+    if (k === 'Bells') v =v.replace(/^\d+ · (?!not)/, '').replace(' kept for the end', ' for the end').replace(/ \(\d+ Cinnamon\)$/, '');
     return [k, v];
   }
 
@@ -1521,9 +1543,14 @@ The rest goes to the other ticks.`;
     const std = (BAIT_LABEL[cfg.standard] || 'standard').replace('SUPER|brie+', 'SB+');
     if (cfg.glazedMode === 'all') return `Every area: Glazed > Pecan (Hill) > ${std}\nBosses: ${std}`;
     const never = cfg.glazedMode === 'never';
+    if (cfg.goal === 'loot') {
+      return `Hill: ${never ? 'Pecan' : 'Glazed > Pecan'}, for Cinnamon\n`
+        + `Workshop: ${std}, Pecan from 240 Cinnamon\n`
+        + `Elsewhere: ${std}; event cheese if parts short`;
+    }
     return `Workshop: Pecan, out of Pecan the Hill on ${std}\n`
       + (never ? '' : `Hill: Glazed while under 240 Cinnamon\n`)
-      + `Elsewhere: ${std}; Pecan > Glazed everywhere while parts are short`;
+      + `Elsewhere: ${std}; event cheese if parts short`;
   }
 
   // What the Fortress would fire now, in words.
